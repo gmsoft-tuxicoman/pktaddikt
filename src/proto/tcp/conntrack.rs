@@ -7,6 +7,7 @@ use crate::stream::PktStream;
 use crate::proto::{Protocols, ProtoInfo};
 use crate::event::{Event, EventPayload};
 use crate::base::UniqueId;
+use crate::proto::ethernet::EthernetMac;
 use crate::messagebus::MessageBus;
 
 use std::collections::BTreeMap;
@@ -24,6 +25,10 @@ pub struct NetTcpConnectionStart {
     pub rev_addr: IpAddr,
     pub rev_port: u16,
     pub client_dir: Option<ConntrackDirection>, // Only known from a SYN or SYN+ACK
+    /// Direction of the first packet
+    pub initial_dir: ConntrackDirection,
+    /// Source MAC of the first packet, when it came off Ethernet.
+    pub first_mac: Option<EthernetMac>,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,6 +98,7 @@ pub struct ConntrackTcp {
     last_ts: PktTime,
     flow: ConntrackFlow,
     flow_state: ConntrackTcpFlowState,
+    first_mac: Option<EthernetMac>,
     pub next_proto: Protocols,
 }
 
@@ -142,6 +148,7 @@ impl ConntrackTcp {
             last_ts: PktTime::from_micros(0),
             flow,
             flow_state: ConntrackTcpFlowState::Probing,
+            first_mac: infos.src_mac(),
             next_proto: proto,
         };
         ct
@@ -337,6 +344,8 @@ impl ConntrackTcp {
                 rev_addr,
                 rev_port,
                 client_dir: ConntrackTcp::syn_client_dir(flags, dir),
+                initial_dir: dir,
+                first_mac: self.first_mac,
             };
 
             let evt = Event::new(data.timestamp(), EventPayload::NetTcpConnectionStart(evt_pload));

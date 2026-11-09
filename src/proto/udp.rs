@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::event::{Event, EventPayload, EventKind};
 use crate::messagebus::MessageBus;
 use crate::base::UniqueId;
+use crate::proto::ethernet::EthernetMac;
 use crate::expectation::ExpectationTable;
 
 use std::time::Duration;
@@ -47,6 +48,8 @@ pub struct NetUdpConnectionStart {
     pub rev_port: u16,
     /// Direction of the first packet
     pub initial_dir: ConntrackDirection,
+    /// Source MAC of the first packet, when it came off Ethernet.
+    pub first_mac: Option<EthernetMac>,
     /// How the first packet was addressed at the link layer, when known.
     pub link_pkt_type: Option<PktLinkType>,
 }
@@ -193,6 +196,7 @@ impl ProtoPktProcessor for ProtoUdp {
                         rev_addr,
                         rev_port,
                         initial_dir: ce_dir,
+                        first_mac: infos.src_mac(),
                         link_pkt_type: infos.link_pkt_type(),
                     };
                     let evt = Event::new(cd.start_ts, EventPayload::NetUdpConnectionStart(evt_pload));

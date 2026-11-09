@@ -1,7 +1,7 @@
 use crate::base::{Parser, ParseErr};
 use crate::proto::{ProtoPktProcessor, Protocols, ProtoInfo};
 use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackDirection, ConntrackData, ConntrackFlow};
-use crate::packet::{Packet, PktInfoStack, PktTime};
+use crate::packet::{Packet, PktInfoStack, PktLinkType, PktTime};
 use crate::config::Config;
 use crate::event::{Event, EventPayload, EventKind};
 use crate::messagebus::MessageBus;
@@ -45,6 +45,10 @@ pub struct NetUdpConnectionStart {
     pub fwd_port: u16,
     pub rev_addr: IpAddr,
     pub rev_port: u16,
+    /// Direction of the first packet
+    pub initial_dir: ConntrackDirection,
+    /// How the first packet was addressed at the link layer, when known.
+    pub link_pkt_type: Option<PktLinkType>,
 }
 
 #[derive(Debug, Serialize)]
@@ -188,6 +192,8 @@ impl ProtoPktProcessor for ProtoUdp {
                         fwd_port,
                         rev_addr,
                         rev_port,
+                        initial_dir: ce_dir,
+                        link_pkt_type: infos.link_pkt_type(),
                     };
                     let evt = Event::new(cd.start_ts, EventPayload::NetUdpConnectionStart(evt_pload));
                     MessageBus::publish_event(evt);

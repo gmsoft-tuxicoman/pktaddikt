@@ -9,6 +9,7 @@ pub mod http;
 pub mod arp;
 pub mod vlan;
 pub mod icmp;
+pub mod icmpv6;
 pub mod dns;
 pub mod tls;
 pub mod sunrpc;
@@ -25,6 +26,7 @@ use crate::proto::tcp::{ProtoTcp, ProtoTcpInfo, TcpConfig};
 use crate::proto::arp::{ProtoArp, ProtoArpInfo};
 use crate::proto::vlan::{ProtoVlan, ProtoVlanInfo};
 use crate::proto::icmp::{ProtoIcmp, ProtoIcmpInfo};
+use crate::proto::icmpv6::{ProtoIcmpv6, ProtoIcmpv6Info};
 use crate::proto::dns::ProtoDnsUdp;
 use crate::proto::sunrpc::{ProtoSunRpcUdp, SunRpcConfig};
 use crate::proto::dhcp::{ProtoDhcp, ProtoDhcpInfo, DhcpConfig};
@@ -91,6 +93,7 @@ pub enum Protocols {
     Arp,
     Vlan,
     Icmp,
+    Icmpv6,
     Dns,
     Tls,
     SunRpc,
@@ -109,6 +112,7 @@ pub enum ProtoInfo {
     Arp(ProtoArpInfo),
     Vlan(ProtoVlanInfo),
     Icmp(ProtoIcmpInfo),
+    Icmpv6(ProtoIcmpv6Info),
     Dhcp(ProtoDhcpInfo),
 }
 
@@ -130,6 +134,7 @@ pub struct Proto {
     arp: ProtoArp,
     vlan: ProtoVlan,
     icmp: ProtoIcmp,
+    icmpv6: ProtoIcmpv6,
     dns: ProtoDnsUdp,
     sunrpc: ProtoSunRpcUdp,
     dhcp: ProtoDhcp,
@@ -152,6 +157,7 @@ impl Proto {
             arp: ProtoArp::new(),
             vlan: ProtoVlan::new(),
             icmp: ProtoIcmp::new(),
+            icmpv6: ProtoIcmpv6::new(),
             dns: ProtoDnsUdp::new(),
             sunrpc: ProtoSunRpcUdp::new(),
             dhcp: ProtoDhcp::new(),
@@ -195,6 +201,7 @@ impl Proto {
                 Protocols::Arp => self.arp.process(pkt, infos),
                 Protocols::Vlan => self.vlan.process(pkt, infos),
                 Protocols::Icmp => self.icmp.process(pkt, infos),
+                Protocols::Icmpv6 => self.icmpv6.process(pkt, infos),
                 Protocols::Dns => self.dns.process(pkt, infos),
                 Protocols::SunRpc => self.sunrpc.process(pkt, infos),
                 Protocols::Dhcp => self.dhcp.process(pkt, infos),

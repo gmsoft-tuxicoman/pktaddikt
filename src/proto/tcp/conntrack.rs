@@ -5,7 +5,7 @@ use crate::proto::tcp::seq::TcpSeq;
 use crate::packet::{Packet, PktTime, PktInfoStack};
 use crate::stream::PktStream;
 use crate::proto::{Protocols, ProtoInfo};
-use crate::event::{Event, EventPayload};
+use crate::event::{Event, EventKind, EventPayload};
 use crate::base::UniqueId;
 use crate::proto::ethernet::EthernetMac;
 use crate::messagebus::MessageBus;
@@ -30,6 +30,11 @@ pub struct NetTcpConnectionStart {
     pub initial_dir: ConntrackDirection,
     /// Source MAC of the first packet, when it came off Ethernet.
     pub first_mac: Option<EthernetMac>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct NetTcpConnectionEstablished {
+    pub conn_id: UniqueId,
 }
 
 #[derive(Debug, Serialize)]
@@ -281,6 +286,9 @@ impl ConntrackTcp {
         }
         
         if new_state > self.state {
+            if new_state >= TcpState::Established && self.state < TcpState::Established {
+                self.send_conn_established_evt();
+            }
             self.state = new_state;
             if new_state == TcpState::Closed {
                 self.send_conn_end_evt();
@@ -305,6 +313,14 @@ impl ConntrackTcp {
         if let Some(update) = ConntrackFlowUpdate::on_packet(&self.flow, totals, self.last_ts, ts, interval) {
             MessageBus::publish_event(Event::new(update.start, EventPayload::NetTcpFlowUpdate(update)));
         }
+    }
+
+    fn send_conn_established_evt(&self) {
+        if !MessageBus::event_has_subscribers(EventKind::NetTcpConnectionEstablished) {
+            return;
+        }
+        let evt_pload = NetTcpConnectionEstablished { conn_id: self.flow.conn_id.clone() };
+        MessageBus::publish_event(Event::new(self.last_ts, EventPayload::NetTcpConnectionEstablished(evt_pload)));
     }
 
     fn send_conn_end_evt(&self) {

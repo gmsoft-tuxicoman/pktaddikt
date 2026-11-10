@@ -428,7 +428,8 @@ impl OutputLogZeek {
                         ConntrackDirection::Reverse => (rev, fwd),
                     };
                     ZeekConnLog {
-                        ts: event.ts,
+                        // End events are stamped with the last packet; zeek wants the first.
+                        ts: event.ts - p.duration,
                         uid: p.conn_id.clone(),
                         orig_h,
                         orig_p,
@@ -454,7 +455,8 @@ impl OutputLogZeek {
                         ConntrackDirection::Reverse => (rev, fwd),
                     };
                     ZeekConnLog {
-                        ts: event.ts,
+                        // End events are stamped with the last packet; zeek wants the first.
+                        ts: event.ts - p.duration,
                         uid: p.conn_id.clone(),
                         orig_h,
                         orig_p,

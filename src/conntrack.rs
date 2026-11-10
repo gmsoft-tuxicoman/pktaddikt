@@ -162,6 +162,10 @@ impl Conntrack {
         self.data.get_or_insert_with(f)
     }
 
+    pub fn data(&self) -> Option<&ConntrackData> {
+        self.data.as_ref()
+    }
+
     pub fn has_children(&self) -> bool {
         self.children.len() > 0
     }
@@ -212,10 +216,9 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
     pub fn get(&self, mut key: K, parent: Option<(ConntrackWeakRef, ConntrackDirection)>) -> (ConntrackRef, ConntrackDirection) {
 
         // Calculate the key and try to find it in the array
-        let hash_key = key.key();
-        let ct_index : usize = (((hash_key >> 32) as u32 ^ hash_key as u32)) as usize % self.entries.capacity();
+        let ct_index = self.index(&key);
 
-        trace!("Searching for conntrack with key {} and parent {:?}", hash_key, parent);
+        trace!("Searching for conntrack with key {} and parent {:?}", key.key(), parent);
 
         let mut ct_list = self.entries[ct_index].lock().unwrap();
 
@@ -275,7 +278,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
         let entries_weak = Arc::downgrade(&self.entries);
         let cleanup_cb = Arc::new(move ||
             if let Some(entries) = entries_weak.upgrade() {
-                ConntrackTable::remove(entries, ct_index, next_id);
+                ConntrackTable::remove(entries, ct_index, next_id, true);
             }
         );
         let ce = Conntrack::new(cleanup_cb);
@@ -301,7 +304,26 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
         (ce, direction)
     }
 
-    fn remove(entries: Arc<Vec<Mutex<ConntrackList<K>>>>, ct_index: usize, id: ConntrackId) {
+    fn index(&self, key: &K) -> usize {
+        let hash_key = key.key();
+        (((hash_key >> 32) as u32 ^ hash_key as u32)) as usize % self.entries.capacity()
+    }
+
+    // Replace a conntrack with a new one, when its key is reused by a new connection.
+    // The caller must not hold the conntrack lock.
+    pub fn replace(&self, key: K, parent: Option<(ConntrackWeakRef, ConntrackDirection)>, ce: &ConntrackRef) -> (ConntrackRef, ConntrackDirection) {
+
+        let ct_index = self.index(&key);
+        let id = self.entries[ct_index].lock().unwrap().iter().find(|ct| Arc::ptr_eq(&ct.ce, ce)).map(|ct| ct.id);
+        if let Some(id) = id {
+            // Keep the parent, the new conntrack will be its child
+            ConntrackTable::remove(self.entries.clone(), ct_index, id, false);
+        }
+
+        self.get(key, parent)
+    }
+
+    fn remove(entries: Arc<Vec<Mutex<ConntrackList<K>>>>, ct_index: usize, id: ConntrackId, cleanup_parent: bool) {
 
         let ct_entry;
         {
@@ -325,7 +347,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
                 debug!("Child not found in parent children");
             }
 
-            if parent_locked.children.len() == 0 {
+            if cleanup_parent && parent_locked.children.len() == 0 {
                parent_cleanup = Some(parent_locked.cleanup_cb.clone());
             }
 
@@ -486,6 +508,29 @@ mod tests {
         assert_eq!(ct_len(&ct), 3);
         ct.purge();
         assert_eq!(ct_len(&ct), 0);
+    }
+
+    #[test]
+    #[traced_test]
+    fn replace() {
+
+        let ct_key = ConntrackKeyTest{ a: 1, b: 2};
+
+        let ct = ConntrackTable::new(CT_TEST_SIZE);
+
+        let (parent, dir) = ct.get(ct_key, None);
+        let parent_ce = Some((Arc::downgrade(&parent), dir));
+        let (old, _) = ct.get(ct_key, parent_ce.clone());
+        ct.get(ct_key, Some((Arc::downgrade(&old), dir))); // Child of the old conntrack
+        assert_eq!(ct_len(&ct), 3);
+
+        let (new, _) = ct.replace(ct_key, parent_ce.clone(), &old);
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(ct_len(&ct), 2); // Old conntrack and its child are gone, parent is kept
+
+        let (found, _) = ct.get(ct_key, parent_ce);
+        assert!(Arc::ptr_eq(&found, &new));
+        assert_eq!(parent.lock().unwrap().children.len(), 1);
     }
 
 

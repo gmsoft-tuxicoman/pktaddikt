@@ -159,8 +159,13 @@ impl ProtoPktProcessor for ProtoTcp {
         }
 
         let ct_key = ConntrackKeyTcp { a: sport, b: dport };
-        let (ce, ce_dir) = self.ct.get(ct_key, Some(parent_ce));
+        let (mut ce, mut ce_dir) = self.ct.get(ct_key, Some(parent_ce.clone()));
 
+        let reused = ce.lock().unwrap().data().and_then(|d| d.downcast_ref::<ConntrackTcp>()).is_some_and(|cd| cd.is_new_connection(ce_dir, seq, ack, flags));
+        if reused {
+            // Ports are reused by a new connection, replace the old one
+            (ce, ce_dir) = self.ct.replace(ct_key, Some(parent_ce), &ce);
+        }
 
         let mut ce_locked = ce.lock().unwrap();
         let cd = ce_locked.get_or_insert_with(|| {

@@ -344,9 +344,9 @@ impl ConntrackTcp {
 
 
             match self.get_dir(dir).start_seq {
-                // We knew about the start seq but we have a new SYN with a different start seq
+                // SYN+ACK retransmitted with a different ISN, the handshake ACK will tell which one is used
                 Some(start_seq) => if start_seq != seq {
-                    debug!("Possible reused TCP connection {:p} in direction {:?}: old seq {:?}, new seq {:?}", &self, dir, start_seq, seq);
+                    debug!("TCP connection {:p}: new start seq {:?} in direction {:?} (was {:?})", &self, seq, dir, start_seq);
                 },
 
                 // We just learned the start sequence
@@ -362,16 +362,10 @@ impl ConntrackTcp {
             // Check the ACK flag
             if (flags & TCP_TH_ACK) != 0 {
                 // We got a SYN+ACK !
-
-                match self.get_dir(op_dir).start_seq {
-                    Some(start_seq) => if start_seq != ack {
-                        debug!("Most definitely a reused TCP connection {:p} in direction {:?}: old seq {:?}, new seq {:?}", &self, op_dir, start_seq, ack);
-                    },
-                    None => {
-                        let queue = self.get_dir_mut(op_dir);
-                        queue.start_seq = Some(ack);
-                        trace!("TCP connection {:p}: start seq {:?} from SYN+ACK in direction {:?}", &self, seq, op_dir);
-                    }
+                if self.get_dir(op_dir).start_seq.is_none() {
+                    let queue = self.get_dir_mut(op_dir);
+                    queue.start_seq = Some(ack);
+                    trace!("TCP connection {:p}: start seq {:?} from SYN+ACK in direction {:?}", &self, seq, op_dir);
                 }
             }
 
@@ -387,9 +381,20 @@ impl ConntrackTcp {
             // capture
             if (flags & TCP_TH_ACK) != 0 && self.get_dir(dir).start_seq == Some(seq) {
                 self.update_state(dir, flags);
-                if self.get_dir(op_dir).start_seq.is_none() {
-                    self.get_dir_mut(op_dir).start_seq = Some(ack);
-                    trace!("TCP connection {:p}: start seq {:?} from ACK after SYN", &self, ack);
+                let op_queue = self.get_dir_mut(op_dir);
+                match op_queue.start_seq {
+                    None => {
+                        op_queue.start_seq = Some(ack);
+                        trace!("TCP connection {:p}: start seq {:?} from ACK after SYN", &self, ack);
+                    },
+                    // The SYN+ACK was retransmitted with a different ISN (e.g. by a SYN proxy).
+                    // This ACK tells which one was accepted, resync if nothing was processed yet.
+                    Some(start_seq) if start_seq != ack && op_queue.cur_seq == Some(start_seq) => {
+                        op_queue.start_seq = Some(ack);
+                        op_queue.cur_seq = Some(ack);
+                        debug!("TCP connection {:p}: start seq {:?} in direction {:?} resynced from ACK after SYN", &self, ack, op_dir);
+                    },
+                    _ => (),
                 }
             }
         }
@@ -478,6 +483,26 @@ impl ConntrackTcp {
 
         // Check if this packet filled a gap
         self.process_more_packets(false);
+    }
+
+    // Check if this packet starts a new connection reusing the same ports
+    pub fn is_new_connection(&self, dir: ConntrackDirection, seq: u32, ack: u32, flags: u8) -> bool {
+
+        if (flags & TCP_TH_SYN) == 0 {
+            return false;
+        }
+
+        let Some(client_isn) = self.forward.start_seq else {
+            return false;
+        };
+
+        if (flags & TCP_TH_ACK) == 0 {
+            // SYN with a new ISN or after the connection was closed
+            dir == ConntrackDirection::Forward && (self.state == TcpState::Closed || TcpSeq(seq) + 1 != client_isn)
+        } else {
+            // SYN+ACK for a SYN we didn't see
+            dir == ConntrackDirection::Reverse && TcpSeq(ack) != client_isn
+        }
     }
 
     pub fn get_conn_id(&self) -> &UniqueId {
@@ -639,7 +664,18 @@ impl ConntrackTcp {
                 ConntrackDirection::Reverse => (gap_rev, ts_rev.unwrap())
             };
 
-            self.get_dir_mut(dir).missed_bytes += gap as u64;
+            let queue = self.get_dir_mut(dir);
+            let head = queue.pkts.first_entry().unwrap();
+            let head = head.get();
+            if (head.flags & TCP_TH_RST) != 0 && head.data.remaining_len() == 0 {
+                // An RST carries no data, no need to fill the gap up to it.
+                // It most likely belongs to another incarnation of the connection.
+                trace!("Skipping gap of {} bytes before RST", gap);
+                queue.cur_seq = Some(head.seq);
+                gap = 0;
+            }
+
+            queue.missed_bytes += gap as u64;
 
             trace!("Filling gap of {} bytes", gap);
 
@@ -1111,6 +1147,67 @@ mod tests {
         assert_eq!(ct.forward.pkts.len(), 1);
 
         // ct is dropped at end of scope: the drain loop must terminate.
+    }
+
+    // SYN retransmitted, the server answers with a new ISN and keeps retransmitting the
+    // old one. The client's handshake ACK tells which ISN is the right one.
+    #[test]
+    #[traced_test]
+    fn conntrack_tcp_synack_new_isn() {
+
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        ct.stream.as_mut().unwrap().add_expectation(&[ 50 ], PktTime::from_micros(0));
+
+        queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 10, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 49, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 10, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Forward, 1, 50, TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 50, 1, 0, &[ 50 ]);
+
+        assert_eq!(ct.reverse.pkts.len(), 0);
+        assert_eq!(ct.reverse.missed_bytes, 0);
+    }
+
+    #[test]
+    fn conntrack_tcp_new_connection() {
+
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        assert!(!ct.is_new_connection(ConntrackDirection::Forward, 0, 0, TCP_TH_SYN)); // Nothing known yet
+
+        queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
+        assert!(!ct.is_new_connection(ConntrackDirection::Forward, 0, 0, TCP_TH_SYN)); // Retransmitted SYN
+        assert!(ct.is_new_connection(ConntrackDirection::Forward, 100, 0, TCP_TH_SYN)); // New ISN
+        assert!(!ct.is_new_connection(ConntrackDirection::Reverse, 100, 0, TCP_TH_SYN)); // Swapped roles, left alone
+        assert!(!ct.is_new_connection(ConntrackDirection::Reverse, 10, 1, TCP_TH_SYN | TCP_TH_ACK)); // SYN+ACK for our SYN
+        assert!(ct.is_new_connection(ConntrackDirection::Reverse, 10, 101, TCP_TH_SYN | TCP_TH_ACK)); // SYN+ACK for another SYN
+        assert!(!ct.is_new_connection(ConntrackDirection::Forward, 1, 0, TCP_TH_ACK)); // Not a SYN
+
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 10, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 11, 1, TCP_TH_RST, &[]);
+        assert!(ct.is_new_connection(ConntrackDirection::Forward, 0, 0, TCP_TH_SYN)); // Same SYN after RST
+    }
+
+    // RST from another incarnation of the connection, far ahead of the expected sequence.
+    // There is nothing to fill up to it.
+    #[test]
+    #[traced_test]
+    fn conntrack_tcp_rst_gap() {
+
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+
+        queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 10, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Forward, 1, 11, TCP_TH_ACK, &[]);
+        queue_pkt(&mut ct, ConntrackDirection::Reverse, 1_000_000_000, 0, TCP_TH_RST, &[]);
+        assert_eq!(ct.reverse.pkts.len(), 1);
+
+        while ct.reverse.pkts.len() > 0 {
+            ct.force_dequeue();
+        }
+        assert_eq!(ct.reverse.missed_bytes, 0);
+        assert_eq!(ct.state, TcpState::Closed);
     }
 }
 

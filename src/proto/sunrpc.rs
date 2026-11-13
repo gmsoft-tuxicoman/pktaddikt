@@ -8,7 +8,7 @@ use crate::base::{Parser, ParseErr};
 use crate::proto::ProtoPktProcessor;
 use crate::stream::{PktStreamProcessor, PktStreamParser};
 use crate::packet::{Packet, PktInfoStack, PktConnInfo};
-use crate::conntrack::{ConntrackDirection, ConntrackTableUnique};
+use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData};
 use crate::proto::sunrpc::nfsv3::ProtoNfsV3;
 use crate::proto::sunrpc::nfsv4::ProtoNfsV4;
 use crate::proto::sunrpc::portmap::ProtoPortmap;
@@ -65,6 +65,8 @@ pub struct ConntrackSunRpc {
     calls: SmallVec<[ProtoSunRpcCall; 2]>,
     prog_id: u32,
 }
+
+impl ConntrackData for ConntrackSunRpc {}
 
 enum ProtoSunRpcProg {
     NfsV3(ProtoNfsV3),

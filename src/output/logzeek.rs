@@ -6,6 +6,7 @@ use crate::proto::ethernet::EthernetMac;
 use crate::messagebus::{MessageBus, MessageTxChannel, MessageRxChannel, Message};
 use crate::base::UniqueId;
 use crate::packet::PktTime;
+use crate::conntrack::ConntrackDirection;
 use crate::config::Config;
 
 use std::collections::HashMap;
@@ -419,42 +420,55 @@ impl OutputLogZeek {
         if self.conn_log.is_some() {
             let log = match &event.payload {
                 EventPayload::NetTcpConnectionEnd(p) => {
+                    // The event is per conntrack direction, orig is the client
+                    let fwd = (p.fwd_addr, p.fwd_port, p.fwd_bytes, p.fwd_pkts, p.fwd_ip_bytes);
+                    let rev = (p.rev_addr, p.rev_port, p.rev_bytes, p.rev_pkts, p.rev_ip_bytes);
+                    let ((orig_h, orig_p, orig_bytes, orig_pkts, orig_ip_bytes), (resp_h, resp_p, resp_bytes, resp_pkts, resp_ip_bytes)) = match p.client_dir {
+                        ConntrackDirection::Forward => (fwd, rev),
+                        ConntrackDirection::Reverse => (rev, fwd),
+                    };
                     ZeekConnLog {
                         ts: event.ts,
                         uid: p.conn_id.clone(),
-                        orig_h: p.client_addr,
-                        orig_p: p.client_port,
-                        resp_h: p.server_addr,
-                        resp_p: p.server_port,
+                        orig_h,
+                        orig_p,
+                        resp_h,
+                        resp_p,
                         proto: "tcp",
                         duration: p.duration,
-                        orig_bytes: p.fwd_bytes,
-                        resp_bytes: p.rev_bytes,
+                        orig_bytes,
+                        resp_bytes,
                         missed_bytes: p.fwd_missed_bytes + p.rev_missed_bytes,
-                        orig_pkts: p.fwd_pkts,
-                        orig_ip_bytes: p.fwd_ip_bytes,
-                        resp_pkts: p.rev_pkts,
-                        resp_ip_bytes: p.rev_ip_bytes,
+                        orig_pkts,
+                        orig_ip_bytes,
+                        resp_pkts,
+                        resp_ip_bytes,
                         ip_proto: 6,
                     }
                 },
                 EventPayload::NetUdpConnectionEnd(p) => {
+                    let fwd = (p.fwd_addr, p.fwd_port, p.fwd_bytes, p.fwd_pkts, p.fwd_ip_bytes);
+                    let rev = (p.rev_addr, p.rev_port, p.rev_bytes, p.rev_pkts, p.rev_ip_bytes);
+                    let ((orig_h, orig_p, orig_bytes, orig_pkts, orig_ip_bytes), (resp_h, resp_p, resp_bytes, resp_pkts, resp_ip_bytes)) = match p.client_dir {
+                        ConntrackDirection::Forward => (fwd, rev),
+                        ConntrackDirection::Reverse => (rev, fwd),
+                    };
                     ZeekConnLog {
                         ts: event.ts,
                         uid: p.conn_id.clone(),
-                        orig_h: p.client_addr,
-                        orig_p: p.client_port,
-                        resp_h: p.server_addr,
-                        resp_p: p.server_port,
+                        orig_h,
+                        orig_p,
+                        resp_h,
+                        resp_p,
                         proto: "udp",
                         duration: p.duration,
-                        orig_bytes: p.fwd_bytes,
-                        resp_bytes: p.rev_bytes,
+                        orig_bytes,
+                        resp_bytes,
                         missed_bytes: 0,
-                        orig_pkts: p.fwd_pkts,
-                        orig_ip_bytes: p.fwd_ip_bytes,
-                        resp_pkts: p.rev_pkts,
-                        resp_ip_bytes: p.rev_ip_bytes,
+                        orig_pkts,
+                        orig_ip_bytes,
+                        resp_pkts,
+                        resp_ip_bytes,
                         ip_proto: 17,
                     }
                 }

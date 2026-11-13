@@ -178,7 +178,7 @@ impl ProtoPktProcessor for ProtoTcp {
                     proto => proto,
                },
             };
-            ConntrackTcp::new(next_proto, infos)
+            ConntrackTcp::new(next_proto, infos, ce_dir)
 
         });
 

@@ -1,6 +1,6 @@
 use crate::base::{Parser, ParseErr};
 use crate::proto::{ProtoPktProcessor, Protocols, ProtoInfo};
-use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackTimer, ConntrackRefOf};
+use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackTimer, ConntrackRefOf, ConntrackData};
 use crate::packet::{Packet, PacketMultipart, PktInfoStack};
 use crate::config::Config;
 
@@ -40,6 +40,8 @@ struct Ipv4Fragment {
 struct ConntrackIpv4 {
     fragments: HashMap<u16, Ipv4Fragment>
 }
+
+impl ConntrackData for ConntrackIpv4 {}
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]

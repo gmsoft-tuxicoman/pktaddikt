@@ -5,7 +5,7 @@ use crate::event::{Event, EventStr, EventPayload, EventKind};
 use crate::messagebus::MessageBus;
 use crate::base::UniqueId;
 use crate::stream::{PktStreamProcessor, PktStreamParser};
-use crate::conntrack::{ConntrackDirection, ConntrackTableUnique};
+use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData};
 
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -183,6 +183,8 @@ pub struct ConntrackDns {
     server_port: u16,
     proto: &'static str,
 }
+
+impl ConntrackData for ConntrackDns {}
 
 impl ConntrackDns {
 

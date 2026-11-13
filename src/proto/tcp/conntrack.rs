@@ -1,5 +1,5 @@
 use crate::base::Parser;
-use crate::conntrack::ConntrackDirection;
+use crate::conntrack::{ConntrackDirection, ConntrackData, ConntrackFlow};
 use crate::proto::tcp::{TCP_TH_SYN, TCP_TH_ACK, TCP_TH_FIN, TCP_TH_RST};
 use crate::proto::tcp::seq::TcpSeq;
 use crate::packet::{Packet, PktTime, PktInfoStack};
@@ -19,20 +19,22 @@ const CONNTRACK_TCP_MAX_BUFFER :u32 = 1024 * 1024;
 #[derive(Debug, Serialize)]
 pub struct NetTcpConnectionStart {
     pub conn_id: UniqueId,
-    pub client_addr: IpAddr,
-    pub server_addr: IpAddr,
-    pub client_port: u16,
-    pub server_port: u16,
+    pub fwd_addr: IpAddr,
+    pub fwd_port: u16,
+    pub rev_addr: IpAddr,
+    pub rev_port: u16,
+    pub client_dir: Option<ConntrackDirection>, // Only known from a SYN or SYN+ACK
 }
 
 #[derive(Debug, Serialize)]
 pub struct NetTcpConnectionEnd {
     pub conn_id: UniqueId,
     pub duration: PktTime,
-    pub client_addr: IpAddr,
-    pub server_addr: IpAddr,
-    pub client_port: u16,
-    pub server_port: u16,
+    pub fwd_addr: IpAddr,
+    pub fwd_port: u16,
+    pub rev_addr: IpAddr,
+    pub rev_port: u16,
+    pub client_dir: ConntrackDirection,
     pub fwd_bytes: u64,
     pub rev_bytes: u64,
     pub fwd_ip_bytes: u64,
@@ -89,30 +91,29 @@ pub struct ConntrackTcp {
     state: TcpState,
     start_ts: Option<PktTime>,
     last_ts: PktTime,
-    conn_id: UniqueId,
+    flow: ConntrackFlow,
     flow_state: ConntrackTcpFlowState,
-    client_port: u16,
-    server_port: u16,
-    client_addr: IpAddr,
-    server_addr: IpAddr,
     pub next_proto: Protocols,
+}
+
+impl ConntrackData for ConntrackTcp {
+    fn flow(&mut self) -> Option<&mut ConntrackFlow> {
+        Some(&mut self.flow)
+    }
 }
 
 impl ConntrackTcp {
 
-    pub fn new(proto: Protocols, infos: &PktInfoStack) -> Self {
-
-        let ip_info = infos.proto_from_last(1).map(|p| p.proto_info.as_ref().unwrap());
-
-        let (client_addr, server_addr) = match ip_info {
-            Some(ProtoInfo::Ipv4(v4)) => (IpAddr::V4(v4.src), IpAddr::V4(v4.dst)),
-            Some(ProtoInfo::Ipv6(v6)) => (IpAddr::V6(v6.src), IpAddr::V6(v6.dst)),
-            _ => unreachable!("TCP conntrack requires an IP layer"),
-        };
+    pub fn new(proto: Protocols, infos: &PktInfoStack, dir: ConntrackDirection) -> Self {
 
         let Some(ProtoInfo::Tcp(tcp_info)) = infos.proto_from_last(0).map(|p| p.proto_info.as_ref().unwrap()) else {
-            unreachable!();
+            unreachable!("TCP conntrack requires TCP info");
         };
+
+        let mut flow = ConntrackFlow::new(infos.get_conn_id().unwrap().clone(), infos, dir);
+        if let Some(client_dir) = ConntrackTcp::syn_client_dir(tcp_info.flags, dir) {
+            flow.set_client_dir(client_dir);
+        }
 
         let ct = ConntrackTcp {
             forward: ConntrackTcpDir {
@@ -139,15 +140,20 @@ impl ConntrackTcp {
             state: TcpState::New,
             start_ts: None,
             last_ts: PktTime::from_micros(0),
-            conn_id: infos.get_conn_id().unwrap().clone(),
+            flow,
             flow_state: ConntrackTcpFlowState::Probing,
-            client_port: tcp_info.sport,
-            server_port: tcp_info.dport,
-            client_addr,
-            server_addr,
             next_proto: proto,
         };
         ct
+    }
+
+    // SYN comes from the client, SYN+ACK from the server
+    fn syn_client_dir(flags: u8, dir: ConntrackDirection) -> Option<ConntrackDirection> {
+        match ((flags & TCP_TH_SYN) != 0, (flags & TCP_TH_ACK) != 0) {
+            (true, false) => Some(dir),
+            (true, true) => Some(dir.opposite()),
+            _ => None,
+        }
     }
 
     fn get_dir(&self, dir: ConntrackDirection) -> &ConntrackTcpDir {
@@ -278,13 +284,16 @@ impl ConntrackTcp {
     fn send_conn_end_evt(&self) {
         // Send the end event. PktTime::sub saturates, so a non-monotonic capture clock
         // (last_ts < start_ts) yields a zero duration rather than panicking.
+        let (fwd_addr, fwd_port) = self.flow.endpoint(ConntrackDirection::Forward);
+        let (rev_addr, rev_port) = self.flow.endpoint(ConntrackDirection::Reverse);
         let evt_pload = NetTcpConnectionEnd {
-            conn_id: self.conn_id.clone(),
+            conn_id: self.flow.conn_id.clone(),
             duration: self.last_ts - self.start_ts.unwrap(),
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
-            client_port: self.client_port,
-            server_port: self.server_port,
+            fwd_addr,
+            fwd_port,
+            rev_addr,
+            rev_port,
+            client_dir: self.flow.client_dir(),
             fwd_bytes: self.forward.tot_bytes,
             rev_bytes: self.reverse.tot_bytes,
             fwd_ip_bytes: self.forward.tot_ip_bytes,
@@ -319,12 +328,15 @@ impl ConntrackTcp {
         // Send the start event
         if self.start_ts.is_none() {
             self.start_ts = Some(data.timestamp());
+            let (fwd_addr, fwd_port) = self.flow.endpoint(ConntrackDirection::Forward);
+            let (rev_addr, rev_port) = self.flow.endpoint(ConntrackDirection::Reverse);
             let evt_pload = NetTcpConnectionStart {
-                conn_id: self.conn_id.clone(),
-                client_addr: self.client_addr,
-                server_addr: self.server_addr,
-                client_port: self.client_port,
-                server_port: self.server_port,
+                conn_id: self.flow.conn_id.clone(),
+                fwd_addr,
+                fwd_port,
+                rev_addr,
+                rev_port,
+                client_dir: ConntrackTcp::syn_client_dir(flags, dir),
             };
 
             let evt = Event::new(data.timestamp(), EventPayload::NetTcpConnectionStart(evt_pload));
@@ -506,7 +518,7 @@ impl ConntrackTcp {
     }
 
     pub fn get_conn_id(&self) -> &UniqueId {
-        &self.conn_id
+        &self.flow.conn_id
     }
 
     fn process_more_packets(&mut self, relax_ack: bool) {
@@ -733,6 +745,10 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn dummy_infos() -> PktInfoStack {
+        tcp_infos(1234, 80, 0)
+    }
+
+    fn tcp_infos(sport: u16, dport: u16, flags: u8) -> PktInfoStack {
         let mut infos = PktInfoStack::new(Protocols::Ipv4);
         infos.set_conn_id(UniqueId::new(PktTime::from_micros(0)));
 
@@ -752,16 +768,36 @@ mod tests {
         info = infos.proto_last_mut();
 
         info.proto_info = Some(ProtoInfo::Tcp(ProtoTcpInfo {
-            sport: 1234,
-            dport: 80,
+            sport,
+            dport,
             seq: 0,
             ack: 0,
             window: 0,
-            flags: 0,
+            flags,
         }));
         //infos.proto_push(Protocols::Test, None);
         infos
 
+    }
+
+    #[test]
+    fn client_guess() {
+
+        let c1 = Ipv4Addr::new(10, 0, 0, 1).into();
+        let c2 = Ipv4Addr::new(10, 0, 0, 2).into();
+        let guess = |sport, dport, flags, dir| ConntrackTcp::new(Protocols::Test, &tcp_infos(sport, dport, flags), dir).flow.client();
+
+        // No SYN: lower port is the server, whatever the conntrack direction
+        assert_eq!(guess(1234, 80, 0, ConntrackDirection::Forward), (c1, 1234));
+        assert_eq!(guess(1234, 80, 0, ConntrackDirection::Reverse), (c1, 1234));
+        assert_eq!(guess(80, 1234, 0, ConntrackDirection::Forward), (c2, 1234));
+
+        // No SYN and equal ports: the sender is the client
+        assert_eq!(guess(5000, 5000, 0, ConntrackDirection::Forward), (c1, 5000));
+
+        // SYN comes from the client and SYN+ACK from the server, regardless of ports
+        assert_eq!(guess(80, 1234, TCP_TH_SYN, ConntrackDirection::Forward), (c1, 80));
+        assert_eq!(guess(1234, 80, TCP_TH_SYN | TCP_TH_ACK, ConntrackDirection::Reverse), (c2, 80));
     }
 
     fn queue_pkt(ct: &mut ConntrackTcp, dir: ConntrackDirection, seq: u32, ack: u32, flags: u8, data: &[u8]) {
@@ -774,7 +810,7 @@ mod tests {
     #[test]
     fn conntrack_tcp_basic() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 0 ], PktTime::from_micros(0));
 
         // Normal 3 way handshake
@@ -788,7 +824,7 @@ mod tests {
     #[test]
     fn conntrack_tcp_missed_syn() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 0 ], PktTime::from_micros(0));
         queue_pkt(&mut ct, ConntrackDirection::Reverse, 0, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);
         queue_pkt(&mut ct, ConntrackDirection::Forward, 1, 1, 0, &[ 0 ]);
@@ -799,7 +835,7 @@ mod tests {
     #[test]
     fn conntrack_tcp_out_of_order_one_direction() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 0 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
@@ -814,7 +850,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_complex() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 2 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 3 ], PktTime::from_micros(0));
@@ -842,7 +878,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_reverse_missing() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 11 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 2 ], PktTime::from_micros(0));
@@ -876,7 +912,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_gap() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 0 ], PktTime::from_micros(0)); // Gap filled for missing packet
         ct.stream.as_mut().unwrap().add_expectation(&[ 3 ], PktTime::from_micros(0));
@@ -897,7 +933,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_state() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 2 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 11 ], PktTime::from_micros(0));
@@ -925,7 +961,7 @@ mod tests {
     #[test]
     fn conntrack_tcp_syn_then_fin() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 10, TCP_TH_SYN, &[]);
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 10, TCP_TH_FIN, &[]);
 
@@ -935,7 +971,7 @@ mod tests {
     fn conntrack_tcp_single_data_packet() {
 
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
 
         queue_pkt(&mut ct, ConntrackDirection::Forward, 1, 11, 0, &[ 1 ]);
@@ -946,7 +982,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_uni_dir_fwd() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 2 ], PktTime::from_micros(0));
 
@@ -970,7 +1006,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_uni_dir_rev() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 11 ], PktTime::from_micros(0));
 
         assert_eq!(ct.state, TcpState::New);
@@ -987,7 +1023,7 @@ mod tests {
     #[test]
     fn conntrack_tcp_rst() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 10, TCP_TH_RST, &[]);
     }
 
@@ -995,7 +1031,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_syn_fin_payload() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 0 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 10 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
@@ -1020,7 +1056,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_trim_buff_size() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1, 2, 3 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 4 ], PktTime::from_micros(0));
 
@@ -1050,7 +1086,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_fin_out_of_order() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 2 ], PktTime::from_micros(0));
 
@@ -1078,7 +1114,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_rst_out_of_order() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
         ct.stream.as_mut().unwrap().add_expectation(&[ 2 ], PktTime::from_micros(0));
 
@@ -1110,7 +1146,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_ack_stall_force_dequeue() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
 
         // Bidirectional handshake
@@ -1137,7 +1173,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_ack_stall_drop() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 1 ], PktTime::from_micros(0));
 
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 10, TCP_TH_SYN, &[]);
@@ -1155,7 +1191,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_synack_new_isn() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         ct.stream.as_mut().unwrap().add_expectation(&[ 50 ], PktTime::from_micros(0));
 
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
@@ -1173,7 +1209,7 @@ mod tests {
     #[test]
     fn conntrack_tcp_new_connection() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
         assert!(!ct.is_new_connection(ConntrackDirection::Forward, 0, 0, TCP_TH_SYN)); // Nothing known yet
 
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
@@ -1195,7 +1231,7 @@ mod tests {
     #[traced_test]
     fn conntrack_tcp_rst_gap() {
 
-        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos());
+        let mut ct = ConntrackTcp::new(Protocols::Test, &dummy_infos(), ConntrackDirection::Forward);
 
         queue_pkt(&mut ct, ConntrackDirection::Forward, 0, 0, TCP_TH_SYN, &[]);
         queue_pkt(&mut ct, ConntrackDirection::Reverse, 10, 1, TCP_TH_SYN | TCP_TH_ACK, &[]);

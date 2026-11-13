@@ -1,6 +1,6 @@
 use crate::base::{Parser, ParseErr};
 use crate::proto::{ProtoPktProcessor, Protocols, ProtoInfo};
-use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackDirection};
+use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackDirection, ConntrackData, ConntrackFlow};
 use crate::packet::{Packet, PktInfoStack, PktTime};
 use crate::config::Config;
 use crate::event::{Event, EventPayload, EventKind};
@@ -41,20 +41,21 @@ impl Default for UdpConfig {
 #[derive(Debug, Serialize)]
 pub struct NetUdpConnectionStart {
     pub conn_id: UniqueId,
-    pub client_addr: IpAddr,
-    pub server_addr: IpAddr,
-    pub client_port: u16,
-    pub server_port: u16,
+    pub fwd_addr: IpAddr,
+    pub fwd_port: u16,
+    pub rev_addr: IpAddr,
+    pub rev_port: u16,
 }
 
 #[derive(Debug, Serialize)]
 pub struct NetUdpConnectionEnd {
     pub conn_id: UniqueId,
     pub duration: PktTime,
-    pub client_addr: IpAddr,
-    pub server_addr: IpAddr,
-    pub client_port: u16,
-    pub server_port: u16,
+    pub fwd_addr: IpAddr,
+    pub fwd_port: u16,
+    pub rev_addr: IpAddr,
+    pub rev_port: u16,
+    pub client_dir: ConntrackDirection,
     pub fwd_bytes: u64,
     pub rev_bytes: u64,
     pub fwd_ip_bytes: u64,
@@ -73,14 +74,16 @@ struct ConntrackUdpDir {
 struct ConntrackUdp {
     forward: ConntrackUdpDir,
     reverse: ConntrackUdpDir,
-    conn_id: UniqueId,
+    flow: ConntrackFlow,
     start_ts: PktTime,
     last_ts: PktTime,
-    client_port: u16,
-    server_port: u16,
-    client_addr: IpAddr,
-    server_addr: IpAddr,
     next_proto: Protocols,
+}
+
+impl ConntrackData for ConntrackUdp {
+    fn flow(&mut self) -> Option<&mut ConntrackFlow> {
+        Some(&mut self.flow)
+    }
 }
 
 pub struct ProtoUdp {
@@ -150,14 +153,6 @@ impl ProtoPktProcessor for ProtoUdp {
         let ts = pkt.timestamp();
         let cd = ce_locked.get_or_insert_with(||
             {
-                let conn_id = UniqueId::new(ts);
-                let ip_info = infos.proto_from_last(1).map(|p| p.proto_info.as_ref().unwrap());
-                let (client_addr, server_addr) = match ip_info {
-                    Some(ProtoInfo::Ipv4(v4)) => (IpAddr::V4(v4.src), IpAddr::V4(v4.dst)),
-                    Some(ProtoInfo::Ipv6(v6)) => (IpAddr::V6(v6.src), IpAddr::V6(v6.dst)),
-                    _ => unreachable!("UDP conntrack requires an IP layer"),
-                };
-
                 let next_proto = match self.et.check(infos) {
                     Some(p) => p,
                     None => match ProtoUdp::next_proto(dport) {
@@ -177,24 +172,22 @@ impl ProtoPktProcessor for ProtoUdp {
                         tot_ip_bytes: 0,
                         tot_pkts: 0,
                     },
-                    conn_id: conn_id.clone(),
+                    flow: ConntrackFlow::new(UniqueId::new(ts), infos, ce_dir),
                     start_ts: ts,
                     last_ts: ts,
-                    client_port: sport,
-                    server_port: dport,
-                    client_addr,
-                    server_addr,
                     next_proto: next_proto,
                 };
 
                 if MessageBus::event_has_subscribers(EventKind::NetUdpConnectionStart) {
 
+                    let (fwd_addr, fwd_port) = cd.flow.endpoint(ConntrackDirection::Forward);
+                    let (rev_addr, rev_port) = cd.flow.endpoint(ConntrackDirection::Reverse);
                     let evt_pload = NetUdpConnectionStart {
-                        conn_id: conn_id.clone(),
-                        client_port: sport,
-                        server_port: dport,
-                        client_addr: cd.client_addr,
-                        server_addr: cd.server_addr,
+                        conn_id: cd.flow.conn_id.clone(),
+                        fwd_addr,
+                        fwd_port,
+                        rev_addr,
+                        rev_port,
                     };
                     let evt = Event::new(cd.start_ts, EventPayload::NetUdpConnectionStart(evt_pload));
                     MessageBus::publish_event(evt);
@@ -207,7 +200,7 @@ impl ProtoPktProcessor for ProtoUdp {
 
         cd.last_ts = pkt.timestamp();
 
-        infos.set_conn_id(cd.conn_id.clone());
+        infos.set_conn_id(cd.flow.conn_id.clone());
 
 
         infos.proto_push(cd.next_proto, Some((ce.clone(), ce_dir)));
@@ -243,12 +236,15 @@ impl Drop for ConntrackUdp {
             return;
         }
 
+        let (fwd_addr, fwd_port) = self.flow.endpoint(ConntrackDirection::Forward);
+        let (rev_addr, rev_port) = self.flow.endpoint(ConntrackDirection::Reverse);
         let evt_pload = NetUdpConnectionEnd {
-            conn_id: self.conn_id.clone(),
-            client_port: self.client_port,
-            server_port: self.server_port,
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
+            conn_id: self.flow.conn_id.clone(),
+            fwd_addr,
+            fwd_port,
+            rev_addr,
+            rev_port,
+            client_dir: self.flow.client_dir(),
             duration: self.last_ts - self.start_ts,
             fwd_bytes: self.forward.tot_bytes,
             rev_bytes: self.reverse.tot_bytes,

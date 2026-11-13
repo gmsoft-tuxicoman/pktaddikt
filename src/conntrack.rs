@@ -1,5 +1,6 @@
 use crate::timer::{TimerManager, TimerId, TimerCb};
-use crate::packet::PktTime;
+use crate::packet::{PktTime, PktInfoStack};
+use crate::base::UniqueId;
 
 use std::sync::{Arc, Weak, Mutex};
 use tracing::{debug, trace};
@@ -8,14 +9,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::mem;
+use std::net::IpAddr;
 
 
 
 // Conntrack with its protocol data, as handed out by the protocol's table
 pub type ConntrackRefOf<D> = Arc<Mutex<Conntrack<Option<D>>>>;
 // Type-erased conntrack, used to link conntracks across protocols
-pub type ConntrackRef = Arc<Mutex<Conntrack<dyn Send>>>;
-pub type ConntrackWeakRef = Weak<Mutex<Conntrack<dyn Send>>>;
+pub type ConntrackRef = Arc<Mutex<Conntrack<dyn ConntrackData>>>;
+pub type ConntrackWeakRef = Weak<Mutex<Conntrack<dyn ConntrackData>>>;
 pub type ConntrackTimerCb<D> = Arc<dyn Fn(ConntrackRefOf<D>) + Send + Sync>;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
@@ -81,8 +83,75 @@ impl<T> ConntrackKey for ConntrackKeyBidir<T>
 
 type ConntrackId = u64;
 
+// Protocol data stored in a conntrack
+pub trait ConntrackData: Send {
+    // Connection info, only for protocols that carry a connection (TCP, UDP)
+    fn flow(&mut self) -> Option<&mut ConntrackFlow> { None }
+}
+
+impl ConntrackData for () {}
+
+impl<D: ConntrackData> ConntrackData for Option<D> {
+    fn flow(&mut self) -> Option<&mut ConntrackFlow> {
+        self.as_mut().and_then(|d| d.flow())
+    }
+}
+
+// A connection between a client and a server
+pub struct ConntrackFlow {
+    pub conn_id: UniqueId,
+    client_dir: ConntrackDirection,
+    // Endpoints as seen by a packet in the forward direction
+    fwd_src: (IpAddr, u16),
+    fwd_dst: (IpAddr, u16),
+}
+
+impl ConntrackFlow {
+
+    // Guess the client from the first packet: the lower port is the server,
+    // with equal ports the sender is the client. Protocols can update it later.
+    pub fn new(conn_id: UniqueId, infos: &PktInfoStack, dir: ConntrackDirection) -> Self {
+        let conn_info = infos.get_conn_info();
+        let src = (conn_info.src_host.unwrap(), conn_info.src_port.unwrap());
+        let dst = (conn_info.dst_host.unwrap(), conn_info.dst_port.unwrap());
+        let (fwd_src, fwd_dst) = match dir {
+            ConntrackDirection::Forward => (src, dst),
+            ConntrackDirection::Reverse => (dst, src),
+        };
+        let client_dir = match src.1 < dst.1 {
+            true => dir.opposite(),
+            false => dir,
+        };
+        Self { conn_id, client_dir, fwd_src, fwd_dst }
+    }
+
+    pub fn client_dir(&self) -> ConntrackDirection {
+        self.client_dir
+    }
+
+    pub fn set_client_dir(&mut self, dir: ConntrackDirection) {
+        self.client_dir = dir;
+    }
+
+    // Endpoint sending the packets in the given direction
+    pub fn endpoint(&self, dir: ConntrackDirection) -> (IpAddr, u16) {
+        match dir {
+            ConntrackDirection::Forward => self.fwd_src,
+            ConntrackDirection::Reverse => self.fwd_dst,
+        }
+    }
+
+    pub fn client(&self) -> (IpAddr, u16) {
+        self.endpoint(self.client_dir)
+    }
+
+    pub fn server(&self) -> (IpAddr, u16) {
+        self.endpoint(self.client_dir.opposite())
+    }
+}
+
 // The protocol data must be the last field: this lets the compiler coerce
-// Arc<Mutex<Conntrack<Option<D>>>> into Arc<Mutex<Conntrack<dyn Send>>> (the
+// Arc<Mutex<Conntrack<Option<D>>>> into Arc<Mutex<Conntrack<dyn ConntrackData>>> (the
 // same unsizing used for Arc<T> -> Arc<dyn Trait>). The erased form is used to
 // link conntracks of different protocols while still giving direct access to
 // the non-generic fields. See https://doc.rust-lang.org/nomicon/exotic-sizes.html
@@ -111,7 +180,7 @@ pub struct ConntrackTableUnique<D> {
     entries: Arc<Mutex<HashMap<usize, ConntrackRefOf<D>>>>
 }
 
-impl<D: Send + 'static> ConntrackTableUnique<D> {
+impl<D: ConntrackData + 'static> ConntrackTableUnique<D> {
 
     pub fn new() -> Self {
         Self {
@@ -175,6 +244,13 @@ impl<D> Conntrack<Option<D>> {
     }
 }
 
+impl<D: ConntrackData + ?Sized> Conntrack<D> {
+
+    pub fn flow(&mut self) -> Option<&mut ConntrackFlow> {
+        self.data.flow()
+    }
+}
+
 impl<D: ?Sized> Conntrack<D> {
 
     pub fn has_children(&self) -> bool {
@@ -210,7 +286,7 @@ impl<D: ?Sized> Drop for Conntrack<D> {
 }
 
 
-impl<K: ConntrackKey + Send + 'static, D: Send + 'static> ConntrackTable<K, D> {
+impl<K: ConntrackKey + Send + 'static, D: ConntrackData + 'static> ConntrackTable<K, D> {
 
     pub fn new(size: usize) -> Self {
 

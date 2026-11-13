@@ -129,7 +129,10 @@ impl<D: Send + 'static> ConntrackTableUnique<D> {
             let cleanup_cb = Arc::new(move || {
                     ConntrackTableUnique::remove(entries.clone(), key);
             });
-            Conntrack::new(cleanup_cb)
+            let ce = Conntrack::new(cleanup_cb);
+            // The parent cleans up its unique child when it goes away
+            parent.0.upgrade().unwrap().lock().unwrap().children.push(ce.clone() as ConntrackRef);
+            ce
         });
 
         (ce.clone(), parent.1)
@@ -544,6 +547,32 @@ mod tests {
         let (found, _) = ct.get(ct_key, parent_ce);
         assert!(Arc::ptr_eq(&found, &new));
         assert_eq!(parent.lock().unwrap().children.len(), 1);
+    }
+
+    #[test]
+    #[traced_test]
+    fn unique_removed_with_parent() {
+
+        let ct_key = ConntrackKeyTest{ a: 1, b: 2};
+
+        let ct = ConntrackTableTest::new(CT_TEST_SIZE);
+        let unique = ConntrackTableUnique::<()>::new();
+
+        let (parent, dir) = ct.get(ct_key, None);
+        let (child, _) = unique.get((downgrade(&parent), dir));
+        assert_eq!(parent.lock().unwrap().children.len(), 1);
+
+        // Same parent returns the same unique conntrack
+        let (child2, _) = unique.get((downgrade(&parent), dir));
+        assert!(Arc::ptr_eq(&child, &child2));
+        assert_eq!(parent.lock().unwrap().children.len(), 1);
+
+        // Cannot call cleanup_cb while locked
+        let cleanup_cb = parent.lock().unwrap().cleanup_cb.clone();
+
+        cleanup_cb();
+        assert_eq!(ct_len(&ct), 0);
+        assert_eq!(unique.entries.lock().unwrap().len(), 0);
     }
 
 

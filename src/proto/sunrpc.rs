@@ -62,7 +62,7 @@ pub struct ProtoSunRpc {
     conn_info: PktConnInfo,
     prog: Option<ProtoSunRpcProg>,
     version: Option<u32>,
-    calls: SmallVec<[ProtoSunRpcCall; 8]>,
+    calls: SmallVec<[ProtoSunRpcCall; 2]>,
     prog_id: u32,
 }
 
@@ -287,7 +287,7 @@ impl ProtoSunRpc {
 
 pub struct ProtoSunRpcUdp {
 
-    ct: ConntrackTableUnique,
+    ct: ConntrackTableUnique<ProtoSunRpc>,
 }
 
 impl ProtoPktProcessor for ProtoSunRpcUdp {
@@ -305,7 +305,7 @@ impl ProtoPktProcessor for ProtoSunRpcUdp {
         let (ce, _) = self.ct.get(info.parent_ce().unwrap());
 
         let mut ce_locked = ce.lock().unwrap();
-        let rpc = ce_locked.get_or_insert_with(|| Box::new(ProtoSunRpc::new(infos))).downcast_mut::<ProtoSunRpc>().unwrap();
+        let rpc = ce_locked.get_or_insert_with(|| ProtoSunRpc::new(infos));
 
 
         rpc.process_message(pkt.to_parser())

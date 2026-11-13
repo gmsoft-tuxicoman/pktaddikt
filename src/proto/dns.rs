@@ -589,7 +589,7 @@ impl ProtoDns {
 }
 
 pub struct ProtoDnsUdp {
-    ct: ConntrackTableUnique,
+    ct: ConntrackTableUnique<ProtoDns>,
 }
 
 impl ProtoPktProcessor for ProtoDnsUdp {
@@ -611,7 +611,7 @@ impl ProtoPktProcessor for ProtoDnsUdp {
         let (ce, ce_dir) = self.ct.get(info.parent_ce().unwrap());
 
         let mut ce_locked = ce.lock().unwrap();
-        let dns = ce_locked.get_or_insert_with(|| Box::new(ProtoDns::new(infos, "udp"))).downcast_mut::<ProtoDns>().unwrap();
+        let dns = ce_locked.get_or_insert_with(|| ProtoDns::new(infos, "udp"));
 
         dns.parse_message(pkt, ce_dir)
     }

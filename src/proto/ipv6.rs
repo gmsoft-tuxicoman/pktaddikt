@@ -17,7 +17,7 @@ pub struct ProtoIpv6Info {
 }
 
 pub struct ProtoIpv6 {
-    ct: ConntrackTable<ConntrackKeyIpv6>,
+    ct: ConntrackTable<ConntrackKeyIpv6, ()>,
 }
 
 

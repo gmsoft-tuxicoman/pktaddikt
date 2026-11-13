@@ -85,7 +85,7 @@ pub struct ConntrackTcp {
 
     forward: ConntrackTcpDir,
     reverse: ConntrackTcpDir,
-    stream: Option<PktStream>,
+    stream: Option<Box<PktStream>>,
     state: TcpState,
     start_ts: Option<PktTime>,
     last_ts: PktTime,
@@ -135,7 +135,7 @@ impl ConntrackTcp {
                 tot_pkts: 0,
                 missed_bytes: 0,
             },
-            stream: PktStream::new(proto, infos),
+            stream: PktStream::new(proto, infos).map(Box::new),
             state: TcpState::New,
             start_ts: None,
             last_ts: PktTime::from_micros(0),

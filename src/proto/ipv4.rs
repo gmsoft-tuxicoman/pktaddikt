@@ -1,6 +1,6 @@
 use crate::base::{Parser, ParseErr};
 use crate::proto::{ProtoPktProcessor, Protocols, ProtoInfo};
-use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackData, ConntrackTimer, ConntrackRef};
+use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackTimer, ConntrackRefOf};
 use crate::packet::{Packet, PacketMultipart, PktInfoStack};
 use crate::config::Config;
 
@@ -27,7 +27,7 @@ pub struct ProtoIpv4Info {
 }
 
 pub struct ProtoIpv4 {
-    ct: ConntrackTable<ConntrackKeyIpv4>,
+    ct: ConntrackTable<ConntrackKeyIpv4, ConntrackIpv4>,
 }
 
 type ConntrackKeyIpv4 = ConntrackKeyBidir<u32>;
@@ -62,12 +62,10 @@ impl Default for Ipv4Config {
 
 impl ProtoIpv4 {
 
-    fn frag_cleanup(ce: ConntrackRef, frag_id: u16) {
+    fn frag_cleanup(ce: ConntrackRefOf<ConntrackIpv4>, frag_id: u16) {
         let mut ce_locked = ce.lock().unwrap();
 
-        let cd = ce_locked.get_or_insert_with(|| Box::new(ConntrackIpv4 { fragments: HashMap::new() }) as ConntrackData)
-                    .downcast_mut::<ConntrackIpv4>()
-                    .unwrap();
+        let cd = ce_locked.get_or_insert_with(|| ConntrackIpv4 { fragments: HashMap::new() });
         trace!("Fragment cleaned up with conntrack {:p} and id {}", Arc::as_ptr(&ce), frag_id);
         cd.fragments.remove(&frag_id);
     }
@@ -190,9 +188,7 @@ impl ProtoPktProcessor for ProtoIpv4 {
 
         let offset = ((frag_off & IP_OFFSET_MASK) << 3) as u32;
 
-        let cd = ce_locked.get_or_insert_with(|| Box::new(ConntrackIpv4 { fragments: HashMap::new() }) as ConntrackData)
-                    .downcast_mut::<ConntrackIpv4>()
-                    .unwrap();
+        let cd = ce_locked.get_or_insert_with(|| ConntrackIpv4 { fragments: HashMap::new() });
 
         let frags_entry = cd.fragments.entry(id);
 

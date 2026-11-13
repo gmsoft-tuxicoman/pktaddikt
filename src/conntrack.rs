@@ -2,7 +2,6 @@ use crate::timer::{TimerManager, TimerId, TimerCb};
 use crate::packet::PktTime;
 
 use std::sync::{Arc, Weak, Mutex};
-use std::any::Any;
 use tracing::{debug, trace};
 use std::time::Duration;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,9 +11,12 @@ use std::mem;
 
 
 
-pub type ConntrackRef = Arc<Mutex<Conntrack>>;
-pub type ConntrackWeakRef = Weak<Mutex<Conntrack>>;
-pub type ConntrackTimerCb = Arc<dyn Fn(ConntrackRef) + Send + Sync>;
+// Conntrack with its protocol data, as handed out by the protocol's table
+pub type ConntrackRefOf<D> = Arc<Mutex<Conntrack<Option<D>>>>;
+// Type-erased conntrack, used to link conntracks across protocols
+pub type ConntrackRef = Arc<Mutex<Conntrack<dyn Send>>>;
+pub type ConntrackWeakRef = Weak<Mutex<Conntrack<dyn Send>>>;
+pub type ConntrackTimerCb<D> = Arc<dyn Fn(ConntrackRefOf<D>) + Send + Sync>;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize)]
 #[repr(usize)]
@@ -77,36 +79,39 @@ impl<T> ConntrackKey for ConntrackKeyBidir<T>
     }
 }
 
-pub type ConntrackData = Box<dyn Any + Send + Sync>;
-
 type ConntrackId = u64;
 
-pub struct Conntrack {
-    data: Option<ConntrackData>,
+// The protocol data must be the last field: this lets the compiler coerce
+// Arc<Mutex<Conntrack<Option<D>>>> into Arc<Mutex<Conntrack<dyn Send>>> (the
+// same unsizing used for Arc<T> -> Arc<dyn Trait>). The erased form is used to
+// link conntracks of different protocols while still giving direct access to
+// the non-generic fields. See https://doc.rust-lang.org/nomicon/exotic-sizes.html
+pub struct Conntrack<D: ?Sized> {
     children: Vec<ConntrackRef>,
     cleanup_cb: TimerCb,
     timer: Option<TimerId>,
+    data: D,
 }
 
-type ConntrackList<K> = Vec<ConntrackEntry<K>>;
+type ConntrackList<K, D> = Vec<ConntrackEntry<K, D>>;
 
-struct ConntrackEntry<K: ConntrackKey> {
+struct ConntrackEntry<K: ConntrackKey, D> {
     key: K,
     parent: Option<ConntrackRef>,
-    ce: ConntrackRef,
+    ce: ConntrackRefOf<D>,
     id: ConntrackId,
 }
 
-pub struct ConntrackTable<K: ConntrackKey> {
-    entries: Arc<Vec<Mutex<ConntrackList<K>>>>,
+pub struct ConntrackTable<K: ConntrackKey, D> {
+    entries: Arc<Vec<Mutex<ConntrackList<K, D>>>>,
     next_id: AtomicU64,
 }
 
-pub struct ConntrackTableUnique {
-    entries: Arc<Mutex<HashMap<usize, ConntrackRef>>>
+pub struct ConntrackTableUnique<D> {
+    entries: Arc<Mutex<HashMap<usize, ConntrackRefOf<D>>>>
 }
 
-impl ConntrackTableUnique {
+impl<D: Send + 'static> ConntrackTableUnique<D> {
 
     pub fn new() -> Self {
         Self {
@@ -114,10 +119,10 @@ impl ConntrackTableUnique {
         }
     }
 
-    pub fn get(&self, parent: (ConntrackWeakRef, ConntrackDirection)) -> (ConntrackRef, ConntrackDirection) {
+    pub fn get(&self, parent: (ConntrackWeakRef, ConntrackDirection)) -> (ConntrackRefOf<D>, ConntrackDirection) {
 
         let mut entries_locked = self.entries.lock().unwrap();
-        let key = parent.0.as_ptr() as usize;
+        let key = parent.0.as_ptr() as *const () as usize;
         let ce = entries_locked.entry(key).or_insert_with(|| {
 
             let entries = self.entries.clone();
@@ -130,7 +135,7 @@ impl ConntrackTableUnique {
         (ce.clone(), parent.1)
     }
 
-    fn remove(entries: Arc<Mutex<HashMap<usize, ConntrackRef>>>, key: usize) {
+    fn remove(entries: Arc<Mutex<HashMap<usize, ConntrackRefOf<D>>>>, key: usize) {
         let mut entries = entries.lock().unwrap();
         entries.remove(&key);
     }
@@ -141,30 +146,33 @@ pub struct ConntrackTimer {
     timer: TimerId,
 }
 
-impl Conntrack {
+impl<D> Conntrack<Option<D>> {
 
-    pub fn new(cleanup_cb: TimerCb) -> ConntrackRef
+    pub fn new(cleanup_cb: TimerCb) -> ConntrackRefOf<D>
     {
         Arc::new(Mutex::new(
         Conntrack {
-            data: None,
             children: Vec::new(),
             cleanup_cb: cleanup_cb,
             timer: None,
+            data: None,
         }))
 
     }
 
-    pub fn get_or_insert_with<F>(&mut self, f: F) -> &mut ConntrackData
+    pub fn get_or_insert_with<F>(&mut self, f: F) -> &mut D
     where
-        F: FnOnce() -> ConntrackData,
+        F: FnOnce() -> D,
     {
         self.data.get_or_insert_with(f)
     }
 
-    pub fn data(&self) -> Option<&ConntrackData> {
+    pub fn data(&self) -> Option<&D> {
         self.data.as_ref()
     }
+}
+
+impl<D: ?Sized> Conntrack<D> {
 
     pub fn has_children(&self) -> bool {
         self.children.len() > 0
@@ -187,7 +195,7 @@ impl Conntrack {
 
 }
 
-impl Drop for Conntrack {
+impl<D: ?Sized> Drop for Conntrack<D> {
 
     fn drop(&mut self) {
         trace!("Conntrack {:p} dropped", self);
@@ -199,7 +207,7 @@ impl Drop for Conntrack {
 }
 
 
-impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
+impl<K: ConntrackKey + Send + 'static, D: Send + 'static> ConntrackTable<K, D> {
 
     pub fn new(size: usize) -> Self {
 
@@ -213,7 +221,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
     }
 
     //#[tracing::instrument(skip(self))]
-    pub fn get(&self, mut key: K, parent: Option<(ConntrackWeakRef, ConntrackDirection)>) -> (ConntrackRef, ConntrackDirection) {
+    pub fn get(&self, mut key: K, parent: Option<(ConntrackWeakRef, ConntrackDirection)>) -> (ConntrackRefOf<D>, ConntrackDirection) {
 
         // Calculate the key and try to find it in the array
         let ct_index = self.index(&key);
@@ -222,7 +230,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
 
         let mut ct_list = self.entries[ct_index].lock().unwrap();
 
-        let mut found: Option<&mut ConntrackEntry<K>> = None;
+        let mut found: Option<&mut ConntrackEntry<K, D>> = None;
 
         let mut direction = parent.as_ref().map_or(ConntrackDirection::Forward, |(_, d)| *d);
 
@@ -232,7 +240,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
                 if let Some(ct_parent) = &ct_entry.parent { // Check the parent of the conntrack entry
                     trace!("Comparing ct_entry {:p} with parent {:p}", Arc::as_ptr(&ct_parent), Weak::as_ptr(&parent_weak));
                     // Make sure the parent is the same
-                    if Arc::as_ptr(&ct_parent) != Weak::as_ptr(&parent_weak) {
+                    if !std::ptr::addr_eq(Arc::as_ptr(&ct_parent), Weak::as_ptr(&parent_weak)) {
                         trace!("Parent did not match");
                         continue;
                     }
@@ -283,7 +291,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
         );
         let ce = Conntrack::new(cleanup_cb);
         if parent_strong.is_some() {
-            parent_strong.as_ref().unwrap().lock().unwrap().children.push(ce.clone());
+            parent_strong.as_ref().unwrap().lock().unwrap().children.push(ce.clone() as ConntrackRef);
         }
 
         if direction == ConntrackDirection::Reverse {
@@ -311,7 +319,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
 
     // Replace a conntrack with a new one, when its key is reused by a new connection.
     // The caller must not hold the conntrack lock.
-    pub fn replace(&self, key: K, parent: Option<(ConntrackWeakRef, ConntrackDirection)>, ce: &ConntrackRef) -> (ConntrackRef, ConntrackDirection) {
+    pub fn replace(&self, key: K, parent: Option<(ConntrackWeakRef, ConntrackDirection)>, ce: &ConntrackRefOf<D>) -> (ConntrackRefOf<D>, ConntrackDirection) {
 
         let ct_index = self.index(&key);
         let id = self.entries[ct_index].lock().unwrap().iter().find(|ct| Arc::ptr_eq(&ct.ce, ce)).map(|ct| ct.id);
@@ -323,7 +331,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
         self.get(key, parent)
     }
 
-    fn remove(entries: Arc<Vec<Mutex<ConntrackList<K>>>>, ct_index: usize, id: ConntrackId, cleanup_parent: bool) {
+    fn remove(entries: Arc<Vec<Mutex<ConntrackList<K, D>>>>, ct_index: usize, id: ConntrackId, cleanup_parent: bool) {
 
         let ct_entry;
         {
@@ -340,7 +348,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
         let mut parent_cleanup: Option<TimerCb> = None;
         if let Some(parent) = ct_entry.parent {
             let mut parent_locked = parent.lock().unwrap();
-            if let Some(pos) = parent_locked.children.iter().position(|item| Arc::ptr_eq(item, &ct_entry.ce)) {
+            if let Some(pos) = parent_locked.children.iter().position(|item| std::ptr::addr_eq(Arc::as_ptr(item), Arc::as_ptr(&ct_entry.ce))) {
                 parent_locked.children.swap_remove(pos);
                 trace!("Child removed from parent children list");
             } else {
@@ -383,7 +391,7 @@ impl<K: ConntrackKey + Send + 'static> ConntrackTable<K> {
 
 impl ConntrackTimer {
 
-    pub fn new(ce: &ConntrackRef, duration: Duration, now: PktTime, action: ConntrackTimerCb) -> Self {
+    pub fn new<D: Send + 'static>(ce: &ConntrackRefOf<D>, duration: Duration, now: PktTime, action: ConntrackTimerCb<D>) -> Self {
 
 
         let ce_weak = Arc::downgrade(ce);
@@ -397,7 +405,7 @@ impl ConntrackTimer {
         TimerManager::requeue(self.timer, duration, now);
     }
 
-    fn process(ce_weak: ConntrackWeakRef, action: ConntrackTimerCb) {
+    fn process<D>(ce_weak: Weak<Mutex<Conntrack<Option<D>>>>, action: ConntrackTimerCb<D>) {
 
         let ce = Weak::upgrade(&ce_weak);
         if ce.is_none() {
@@ -424,8 +432,13 @@ mod tests {
 
 
     type ConntrackKeyTest = ConntrackKeyBidir<u32>;
+    type ConntrackTableTest = ConntrackTable<ConntrackKeyTest, ()>;
 
-    fn ct_len<K: ConntrackKey>(ct: &ConntrackTable<K>) -> usize {
+    fn downgrade(ce: &ConntrackRefOf<()>) -> ConntrackWeakRef {
+        Arc::downgrade(ce) as ConntrackWeakRef
+    }
+
+    fn ct_len<K: ConntrackKey, D>(ct: &ConntrackTable<K, D>) -> usize {
         let mut count = 0;
 
         for entry in ct.entries.iter() {
@@ -441,7 +454,7 @@ mod tests {
     fn add_remove() {
 
         let ct_key = ConntrackKeyTest{ a: 1, b: 2};
-        let ct = ConntrackTable::new(CT_TEST_SIZE);
+        let ct = ConntrackTableTest::new(CT_TEST_SIZE);
         let (ce, _) = ct.get(ct_key, None);
         assert_eq!(ct_len(&ct), 1);
 
@@ -461,10 +474,10 @@ mod tests {
         // Use the same ct_key for parent and child to make sure it creates different conntracks
         let ct_key = ConntrackKeyTest{ a: 1, b: 2};
 
-        let ct = ConntrackTable::new(CT_TEST_SIZE);
+        let ct = ConntrackTableTest::new(CT_TEST_SIZE);
 
         let (parent, dir) = ct.get(ct_key, None);
-        ct.get(ct_key, Some((Arc::downgrade(&parent), dir)));
+        ct.get(ct_key, Some((downgrade(&parent), dir)));
         assert_eq!(ct_len(&ct), 2);
 
         // Cannot call cleanup_cb while locked
@@ -482,7 +495,7 @@ mod tests {
         let ct_key_fwd = ConntrackKeyTest{ a: 1, b: 2};
         let ct_key_rev = ConntrackKeyTest{ a: 2, b: 1};
 
-        let ct = ConntrackTable::new(CT_TEST_SIZE);
+        let ct = ConntrackTableTest::new(CT_TEST_SIZE);
 
         let (ce_fwd, _) = ct.get(ct_key_fwd, None);
         assert_eq!(ct_len(&ct), 1);
@@ -497,7 +510,7 @@ mod tests {
     #[traced_test]
     fn purge() {
 
-        let ct = ConntrackTable::new(CT_TEST_SIZE);
+        let ct = ConntrackTableTest::new(CT_TEST_SIZE);
         let ct_key1 = ConntrackKeyTest{ a: 1, b: 2};
         let ct_key2 = ConntrackKeyTest{ a: 2, b: 3};
         let ct_key3 = ConntrackKeyTest{ a: 3, b: 4};
@@ -516,12 +529,12 @@ mod tests {
 
         let ct_key = ConntrackKeyTest{ a: 1, b: 2};
 
-        let ct = ConntrackTable::new(CT_TEST_SIZE);
+        let ct = ConntrackTableTest::new(CT_TEST_SIZE);
 
         let (parent, dir) = ct.get(ct_key, None);
-        let parent_ce = Some((Arc::downgrade(&parent), dir));
+        let parent_ce = Some((downgrade(&parent), dir));
         let (old, _) = ct.get(ct_key, parent_ce.clone());
-        ct.get(ct_key, Some((Arc::downgrade(&old), dir))); // Child of the old conntrack
+        ct.get(ct_key, Some((downgrade(&old), dir))); // Child of the old conntrack
         assert_eq!(ct_len(&ct), 3);
 
         let (new, _) = ct.replace(ct_key, parent_ce.clone(), &old);

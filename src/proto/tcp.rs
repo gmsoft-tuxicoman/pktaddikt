@@ -3,7 +3,7 @@ pub mod conntrack;
 
 use crate::base::{Parser, ParseErr};
 use crate::proto::{ProtoPktProcessor, Protocols, ProtoInfo};
-use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackData, ConntrackDirection};
+use crate::conntrack::{ConntrackTable, ConntrackKeyBidir, ConntrackDirection};
 use crate::packet::{Packet, PktInfoStack};
 use crate::proto::tcp::conntrack::{ConntrackTcp, TcpState};
 use crate::config::Config;
@@ -58,7 +58,7 @@ const TCP_TH_RST: u8 = 0x4;
 const TCP_TH_ACK: u8 = 0x10;
 
 pub struct ProtoTcp {
-    ct: ConntrackTable<ConntrackKeyTcp>,
+    ct: ConntrackTable<ConntrackKeyTcp, ConntrackTcp>,
     et: &'static ExpectationTable,
 }
 
@@ -161,7 +161,7 @@ impl ProtoPktProcessor for ProtoTcp {
         let ct_key = ConntrackKeyTcp { a: sport, b: dport };
         let (mut ce, mut ce_dir) = self.ct.get(ct_key, Some(parent_ce.clone()));
 
-        let reused = ce.lock().unwrap().data().and_then(|d| d.downcast_ref::<ConntrackTcp>()).is_some_and(|cd| cd.is_new_connection(ce_dir, seq, ack, flags));
+        let reused = ce.lock().unwrap().data().is_some_and(|cd| cd.is_new_connection(ce_dir, seq, ack, flags));
         if reused {
             // Ports are reused by a new connection, replace the old one
             (ce, ce_dir) = self.ct.replace(ct_key, Some(parent_ce), &ce);
@@ -178,9 +178,9 @@ impl ProtoPktProcessor for ProtoTcp {
                     proto => proto,
                },
             };
-            Box::new(ConntrackTcp::new(next_proto, infos)) as ConntrackData
+            ConntrackTcp::new(next_proto, infos)
 
-        }).downcast_mut::<ConntrackTcp>().unwrap();
+        });
 
 
         infos.proto_push(cd.next_proto, Some((ce.clone(), ce_dir)));

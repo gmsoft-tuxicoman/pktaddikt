@@ -84,7 +84,7 @@ struct ConntrackUdp {
 }
 
 pub struct ProtoUdp {
-    ct: ConntrackTable<ConntrackKeyUdp>,
+    ct: ConntrackTable<ConntrackKeyUdp, ConntrackUdp>,
     et: &'static ExpectationTable,
 }
 
@@ -166,7 +166,7 @@ impl ProtoPktProcessor for ProtoUdp {
                     },
                 };
 
-                let cd = Box::new(ConntrackUdp {
+                let cd = ConntrackUdp {
                     forward: ConntrackUdpDir {
                         tot_bytes: 0,
                         tot_ip_bytes: 0,
@@ -185,8 +185,7 @@ impl ProtoPktProcessor for ProtoUdp {
                     client_addr,
                     server_addr,
                     next_proto: next_proto,
-                    }
-                );
+                };
 
                 if MessageBus::event_has_subscribers(EventKind::NetUdpConnectionStart) {
 
@@ -204,7 +203,7 @@ impl ProtoPktProcessor for ProtoUdp {
 
             }
 
-        ).downcast_mut::<ConntrackUdp>().unwrap();
+        );
 
         cd.last_ts = pkt.timestamp();
 

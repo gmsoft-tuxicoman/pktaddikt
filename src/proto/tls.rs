@@ -2,7 +2,7 @@ use crate::base::{Parser, ParseErr};
 use crate::stream::{PktStreamProcessor, PktStreamParser, PktSubStream};
 use crate::packet::PktInfoStack;
 use std::net::IpAddr;
-use crate::conntrack::ConntrackDirection;
+use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::event::{EventStr, EventPayload, Event};
 use crate::base::UniqueId;
 use crate::packet::Packet;
@@ -73,11 +73,6 @@ impl Default for ProtoTlsDir {
 pub struct ProtoTls {
 
     dir: [ProtoTlsDir;2],
-    conn_id: UniqueId,
-    client_addr: IpAddr,
-    client_port: u16,
-    server_addr: IpAddr,
-    server_port: u16,
 }
 
 impl ProtoTls {
@@ -115,19 +110,13 @@ impl ProtoTls {
 
 impl PktStreamProcessor for ProtoTls {
 
-    fn new(infos: &PktInfoStack) -> Self {
-        let conn_info = infos.get_conn_info();
+    fn new(_infos: &PktInfoStack) -> Self {
         Self {
             dir: [ProtoTlsDir::default(), ProtoTlsDir::default()],
-            conn_id: infos.get_conn_id().unwrap().clone(),
-            client_addr: conn_info.src_host.unwrap(),
-            client_port: conn_info.src_port.unwrap(),
-            server_addr: conn_info.dst_host.unwrap(),
-            server_port: conn_info.dst_port.unwrap(),
         }
     }
 
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         let status = &mut self.dir[dir as usize];
 
@@ -149,7 +138,7 @@ impl PktStreamProcessor for ProtoTls {
         let ret = match status.state {
             ProtoTlsState::Handshake => {
                 let mut stream_data = status.handshake_stream.add_packet(&mut pkt);
-                status.handshake_proto.process(dir, &mut stream_data, &self.conn_id, self.client_addr, self.client_port, self.server_addr, self.server_port)
+                status.handshake_proto.process(dir, &mut stream_data, flow)
             }
             ProtoTlsState::ChangeCipher => {
                 if pkt.read_u8()? != 1 {
@@ -202,7 +191,7 @@ impl ProtoTlsHandshake {
         }
     }
 
-    fn process(&mut self, _dir: ConntrackDirection, parser: &mut PktStreamParser, conn_id: &UniqueId, client_addr: IpAddr, client_port: u16, server_addr: IpAddr, server_port: u16) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, parser: &mut PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
             
         if self.ctype.is_none() {
             let ctype = match parser.read_u8()? {
@@ -242,7 +231,16 @@ impl ProtoTlsHandshake {
         let mut pkt = parser.sub_packet(self.clen)?;
 
         let ret = match self.ctype {
-            Some(ProtoTlsHandshakeType::ClientHello) => self.parse_client_hello(&mut pkt, conn_id, client_addr, client_port, server_addr, server_port),
+            Some(ProtoTlsHandshakeType::ClientHello) => {
+                flow.set_client_dir(dir);
+                let (client_addr, client_port) = flow.client();
+                let (server_addr, server_port) = flow.server();
+                self.parse_client_hello(&mut pkt, &flow.conn_id, client_addr, client_port, server_addr, server_port)
+            },
+            Some(ProtoTlsHandshakeType::ServerHello) => {
+                flow.set_client_dir(dir.opposite());
+                Ok(())
+            },
             _ => Ok(())
         };
 

@@ -191,7 +191,7 @@ impl ConntrackTcp {
         }
         trace!("Sending packet with ts {}", data.timestamp());
         if self.stream.is_some() {
-            self.stream.as_mut().unwrap().process_packet(dir, data);
+            self.stream.as_mut().unwrap().process_packet(dir, data, &mut self.flow);
         }
     }
 

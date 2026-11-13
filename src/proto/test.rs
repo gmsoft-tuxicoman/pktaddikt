@@ -4,7 +4,7 @@ use crate::base::{Parser, ParseErr};
 use crate::proto::{ProtoPktProcessor, Protocols};
 use crate::stream::{PktStreamProcessor, PktStreamParser};
 use crate::packet::{Packet, PktTime, PktInfoStack};
-use crate::conntrack::ConntrackDirection;
+use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -66,7 +66,7 @@ impl PktStreamProcessor for ProtoTest {
     }
 
 
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
         let data = parser.peek(0)?;
         println!("Data: {:x?}, (len: {})", data, data.len());
 

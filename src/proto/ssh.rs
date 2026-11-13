@@ -1,7 +1,7 @@
 use crate::base::{Parser, ParseErr};
 use crate::stream::{PktStreamProcessor, PktStreamParser};
 use crate::packet::{PktInfoStack, Packet, PktTime};
-use crate::conntrack::ConntrackDirection;
+use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::event::{EventStr, EventKind, Event, EventPayload};
 use crate::base::UniqueId;
 use crate::messagebus::MessageBus;
@@ -109,7 +109,7 @@ impl PktStreamProcessor for ProtoSsh {
         }
     }
 
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetSshSession) || self.evt_pload.is_none() {
             return Err(ParseErr::Stop);

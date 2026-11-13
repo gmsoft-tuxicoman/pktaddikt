@@ -5,7 +5,7 @@ use crate::event::{Event, EventStr, EventPayload, EventKind};
 use crate::messagebus::MessageBus;
 use crate::base::UniqueId;
 use crate::stream::{PktStreamProcessor, PktStreamParser};
-use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData};
+use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData, ConntrackFlow};
 
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -638,7 +638,7 @@ impl PktStreamProcessor for ProtoDnsTcp {
     }
 
     // DNS over TCP
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         if ! (MessageBus::event_has_subscribers(EventKind::NetDnsMessage)) {
             return Err(ParseErr::Stop);

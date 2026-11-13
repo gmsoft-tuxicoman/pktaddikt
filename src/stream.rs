@@ -1,7 +1,7 @@
 use crate::base::{Parser, ParseErr};
 use crate::packet::{Packet, PktInfoStack, PktTime};
 use crate::proto::Protocols;
-use crate::conntrack::ConntrackDirection;
+use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::proto::test::ProtoTest;
 use crate::proto::http::ProtoHttp;
 use crate::proto::dns::ProtoDnsTcp;
@@ -17,7 +17,7 @@ use tracing::debug;
 
 pub trait PktStreamProcessor {
     fn new(infos: &PktInfoStack) -> Self;
-    fn process(&mut self, dir: ConntrackDirection, parser: PktStreamParser) -> Result<(), ParseErr>;
+    fn process(&mut self, dir: ConntrackDirection, parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr>;
 }
 
 pub enum PktStreamProto {
@@ -69,7 +69,7 @@ impl PktStream {
         test.add_expectation(data, ts);
     }
 
-    pub fn process_packet(&mut self, dir: ConntrackDirection, pkt: &mut Packet) {
+    pub fn process_packet(&mut self, dir: ConntrackDirection, pkt: &mut Packet, flow: &mut ConntrackFlow) {
 
         if ! self.is_active {
             return;
@@ -84,12 +84,12 @@ impl PktStream {
         let ret = loop {
             let parser = PktStreamParser::new(pkt, pkt_buff, false);
             let ret = match &mut self.proto {
-                PktStreamProto::Test(p) => p.process(dir, parser),
-                PktStreamProto::Http(p) => p.process(dir, parser),
-                PktStreamProto::Dns(p) => p.process(dir, parser),
-                PktStreamProto::Tls(p) => p.process(dir, parser),
-                PktStreamProto::SunRpc(p) => p.process(dir, parser),
-                PktStreamProto::Ssh(p) => p.process(dir, parser),
+                PktStreamProto::Test(p) => p.process(dir, parser, flow),
+                PktStreamProto::Http(p) => p.process(dir, parser, flow),
+                PktStreamProto::Dns(p) => p.process(dir, parser, flow),
+                PktStreamProto::Tls(p) => p.process(dir, parser, flow),
+                PktStreamProto::SunRpc(p) => p.process(dir, parser, flow),
+                PktStreamProto::Ssh(p) => p.process(dir, parser, flow),
             };
 
             if ret.is_err() {

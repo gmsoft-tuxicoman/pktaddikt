@@ -2,7 +2,7 @@ use crate::base::{Parser, ParseErr};
 use crate::stream::{PktStreamProcessor, PktStreamParser};
 use crate::packet::{PktInfoStack, PktTime};
 use std::net::IpAddr;
-use crate::conntrack::ConntrackDirection;
+use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::event::{Event, EventPayload, EventStr, EventKind};
 use crate::messagebus::MessageBus;
 use crate::base::{atoi, htoi, UniqueId};
@@ -110,20 +110,14 @@ impl ProtoHttpStateInfo {
 #[derive(Debug)]
 pub struct ProtoHttp {
 
-    client_dir: Option<ConntrackDirection>,
     info: [ProtoHttpStateInfo;2],
-    conn_id: UniqueId,
-    client_addr: IpAddr,
-    client_port: u16,
-    server_addr: IpAddr,
-    server_port: u16,
     last_status: u16,
     request_queue: VecDeque<NetHttpRequest>,
 }
 
 impl ProtoHttp {
 
-    fn parse_first_line(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn parse_first_line(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         // Check if there is any reason to parse Http stuff first
         if ! (MessageBus::event_has_subscribers(EventKind::NetHttpRequest)
@@ -183,26 +177,20 @@ impl ProtoHttp {
 
         match tok1.len() > 5 && tok1[..5].eq_ignore_ascii_case(b"HTTP/") {
             false => {
-                // We got a request
-                match self.client_dir {
-                    None => { self.client_dir = Some(dir); },
-                    Some(d) => {
-                        if d != dir {
-                            // We got a request in the wrong direction
-                            return Err(ParseErr::Invalid("Request received from the client"));
-                        }
-                    }
-                };
-                self.parse_request(tok1, tok2, tok3, dir, ts)
+                // We got a request, it comes from the client
+                flow.set_client_dir(dir);
+                self.parse_request(tok1, tok2, tok3, dir, ts, flow)
             },
             true => {
-                self.parse_response(tok1, tok2, tok3, dir, ts)
+                // We got a response, it comes from the server
+                flow.set_client_dir(dir.opposite());
+                self.parse_response(tok1, tok2, tok3, dir, ts, flow)
             }
         }
 
     }
 
-    fn parse_request(&mut self, method: &[u8], uri: &[u8], version: &[u8], dir: ConntrackDirection, ts: PktTime) -> Result<(), ParseErr> {
+    fn parse_request(&mut self, method: &[u8], uri: &[u8], version: &[u8], dir: ConntrackDirection, ts: PktTime, flow: &ConntrackFlow) -> Result<(), ParseErr> {
 
         // Make sure we got something that looks like a method
         for &b in method {
@@ -229,12 +217,14 @@ impl ProtoHttp {
             return Ok(());
         }
 
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         let evt = NetHttpRequest {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.client_addr,
-            client_port: self.client_port,
-            server_addr: self.server_addr,
-            server_port: self.server_port,
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             ts,
             method: String::from_utf8_lossy(method).into_owned(),
             version: String::from_utf8_lossy(version).into_owned(),
@@ -256,7 +246,7 @@ impl ProtoHttp {
         Ok(())
     }
 
-    fn parse_response(&mut self, version: &[u8], status: &[u8], reason: &[u8], dir: ConntrackDirection, ts: PktTime) -> Result<(), ParseErr> {
+    fn parse_response(&mut self, version: &[u8], status: &[u8], reason: &[u8], dir: ConntrackDirection, ts: PktTime, flow: &ConntrackFlow) -> Result<(), ParseErr> {
 
         // Parse status code
 
@@ -274,12 +264,14 @@ impl ProtoHttp {
 
         trace!("HTTP Status code: {}", status_code);
 
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         let evt = NetHttpResponse {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.client_addr,
-            client_port: self.client_port,
-            server_addr: self.server_addr,
-            server_port: self.server_port,
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             ts,
             version: String::from_utf8_lossy(version).into_owned(),
             status: status_code as u16,
@@ -296,7 +288,7 @@ impl ProtoHttp {
         Ok(())
     }
 
-    fn parse_headers(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn parse_headers(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &ConntrackFlow) -> Result<(), ParseErr> {
         let line = parser.readline()?;
 
         if line.len() == 0 {
@@ -321,14 +313,14 @@ impl ProtoHttp {
                     self.on_body_done(dir);
                     return Ok(());
                 }
-            } else if Some(dir) == self.client_dir && !self.info[dir as usize].chunked {
+            } else if dir == flow.client_dir() && !self.info[dir as usize].chunked {
                 // Request with no Content-Length and not chunked: no body
                 self.on_body_done(dir);
                 return Ok(());
             }
 
             // Some status codes must not contain a body
-            if Some(dir.opposite()) == self.client_dir && ((self.last_status >= 100 && self.last_status < 200) || self.last_status == 204 || self.last_status == 304) {
+            if dir.opposite() == flow.client_dir() && ((self.last_status >= 100 && self.last_status < 200) || self.last_status == 204 || self.last_status == 304) {
                 self.on_body_done(dir);
                 return Ok(());
             }
@@ -540,15 +532,16 @@ impl ProtoHttp {
 
 impl Drop for ProtoHttp {
     fn drop(&mut self) {
-        if let Some(client_dir) = self.client_dir {
-            // Flush client side first so any pending request lands in the queue
-            // before the server side is processed
-            if self.info[client_dir as usize].pending_event.is_some() {
-                self.on_body_done(client_dir);
+        // Flush the request first so it lands in the queue before the response is processed
+        let dirs = [ConntrackDirection::Forward, ConntrackDirection::Reverse];
+        for dir in dirs {
+            if let Some(ProtoHttpPendingEvent::Request(_)) = self.info[dir as usize].pending_event {
+                self.on_body_done(dir);
             }
-            let server_dir = client_dir.opposite();
-            if self.info[server_dir as usize].pending_event.is_some() {
-                self.on_body_done(server_dir);
+        }
+        for dir in dirs {
+            if self.info[dir as usize].pending_event.is_some() {
+                self.on_body_done(dir);
             }
         }
     }
@@ -556,16 +549,10 @@ impl Drop for ProtoHttp {
 
 impl PktStreamProcessor for ProtoHttp {
 
-    fn new(infos: &PktInfoStack) -> Self {
+    fn new(_infos: &PktInfoStack) -> Self {
 
 
-        let conn_info = infos.get_conn_info();
         ProtoHttp {
-            conn_id: infos.get_conn_id().unwrap().clone(),
-            client_addr: conn_info.src_host.unwrap(),
-            client_port: conn_info.src_port.unwrap(),
-            server_addr: conn_info.dst_host.unwrap(),
-            server_port: conn_info.dst_port.unwrap(),
             info:  [ ProtoHttpStateInfo {
                 state: ProtoHttpState::FirstLine,
                 content_len: None,
@@ -586,20 +573,19 @@ impl PktStreamProcessor for ProtoHttp {
                 blob: None,
                 content_decoder: None,
             } ],
-            client_dir: None,
             last_status: 0,
             request_queue: VecDeque::new(),
         }
     }
 
-    fn process(&mut self, dir: ConntrackDirection, parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         match self.info[dir as usize].state {
-            ProtoHttpState::FirstLine => self.parse_first_line(dir, parser),
-            ProtoHttpState::Headers => self.parse_headers(dir, parser),
+            ProtoHttpState::FirstLine => self.parse_first_line(dir, parser, flow),
+            ProtoHttpState::Headers => self.parse_headers(dir, parser, flow),
             ProtoHttpState::Body => {
 
-                if Some(dir.opposite()) == self.client_dir  && self.info[dir as usize].content_pos == 0 {
+                if dir.opposite() == flow.client_dir() && self.info[dir as usize].content_pos == 0 {
                     // We need to check if the body looks like a reply
                     // If it does, then we assume it's a reply to a HEAD request
                     let data = parser.peek(5)?;
@@ -625,7 +611,7 @@ mod tests {
     use crate::packet::{Packet, PktInfoStack, PktTime};
     use crate::proto::{Protocols, ProtoInfo};
     use crate::stream::PktStream;
-    use crate::conntrack::ConntrackDirection;
+    use crate::conntrack::{ConntrackDirection, ConntrackFlow};
     use crate::proto::ipv4::ProtoIpv4Info;
     use crate::proto::tcp::ProtoTcpInfo;
     use crate::base::UniqueId;
@@ -665,9 +651,10 @@ mod tests {
         infos.proto_push(Protocols::Http, None);
 
         let mut stream = PktStream::new(Protocols::Http, &infos).unwrap();
+        let mut flow = ConntrackFlow::new(UniqueId::new(PktTime::from_micros(0)), &infos, ConntrackDirection::Forward);
 
         let mut pkt = Packet::from_slice(PktTime::from_micros(0), b"GET / HTTP/1.1\r\n");
-        stream.process_packet(ConntrackDirection::Forward, &mut pkt);
+        stream.process_packet(ConntrackDirection::Forward, &mut pkt, &mut flow);
 
     }
 

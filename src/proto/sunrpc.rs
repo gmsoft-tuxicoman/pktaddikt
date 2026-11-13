@@ -8,7 +8,7 @@ use crate::base::{Parser, ParseErr};
 use crate::proto::ProtoPktProcessor;
 use crate::stream::{PktStreamProcessor, PktStreamParser};
 use crate::packet::{Packet, PktInfoStack, PktConnInfo};
-use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData};
+use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData, ConntrackFlow};
 use crate::proto::sunrpc::nfsv3::ProtoNfsV3;
 use crate::proto::sunrpc::nfsv4::ProtoNfsV4;
 use crate::proto::sunrpc::portmap::ProtoPortmap;
@@ -335,7 +335,7 @@ impl PktStreamProcessor for ProtoSunRpcTcp {
 
 
     // SUN RPC over TCP
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         trace!("Processing packet at {:?}", parser.timestamp());
 

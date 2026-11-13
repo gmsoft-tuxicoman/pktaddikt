@@ -175,7 +175,7 @@ pub struct NetDnsMessage {
 }
 
 #[derive(Debug)]
-pub struct ProtoDns {
+pub struct ConntrackDns {
     conn_id: UniqueId,
     client_addr: IpAddr,
     client_port: u16,
@@ -184,7 +184,7 @@ pub struct ProtoDns {
     proto: &'static str,
 }
 
-impl ProtoDns {
+impl ConntrackDns {
 
     pub fn new(infos: &PktInfoStack, proto: &'static str) -> Self {
         let conn_info = infos.get_conn_info();
@@ -280,7 +280,7 @@ impl ProtoDns {
     }
 
     fn parse_rr(data: &[u8], offset: usize) -> Result<(NetDnsRecord, usize), ParseErr> {
-        let (name, mut offset) = ProtoDns::parse_name(data, offset)?;
+        let (name, mut offset) = ConntrackDns::parse_name(data, offset)?;
 
         if data.len() < offset + 10 {
             debug!("Record truncated");
@@ -309,17 +309,17 @@ impl ProtoDns {
                 NetDnsRecordData::A(Ipv4Addr::new(data[offset], data[offset + 1], data[offset + 2], data[offset + 3]))
             }
             2 => {
-                let (ns, _) = ProtoDns::parse_name(data, offset)?;
+                let (ns, _) = ConntrackDns::parse_name(data, offset)?;
                 NetDnsRecordData::NS(ns.to_vec().into())
             }
             5 => {
-                let (cname, _) = ProtoDns::parse_name(data, offset)?;
+                let (cname, _) = ConntrackDns::parse_name(data, offset)?;
                 NetDnsRecordData::CNAME(cname.to_vec().into())
             }
             6 => {
-                let (mname, new_offset) = ProtoDns::parse_name(data, offset)?;
+                let (mname, new_offset) = ConntrackDns::parse_name(data, offset)?;
                 offset = new_offset;
-                let (rname, new_offset) = ProtoDns::parse_name(data, offset)?;
+                let (rname, new_offset) = ConntrackDns::parse_name(data, offset)?;
                 offset = new_offset;
                 if data.len() < offset + 20 {
                     return Err(ParseErr::Invalid("SOA record rdata too short"));
@@ -345,7 +345,7 @@ impl ProtoDns {
                 })
             }
             12 => {
-                let (ptr, _) = ProtoDns::parse_name(data, offset)?;
+                let (ptr, _) = ConntrackDns::parse_name(data, offset)?;
                 NetDnsRecordData::PTR(ptr.to_vec().into())
             }
             15 => {
@@ -353,7 +353,7 @@ impl ProtoDns {
                     return Err(ParseErr::Invalid("MX record rdata too short"));
                 }
                 let pref = ((data[offset] as u16) << 8) + (data[offset + 1] as u16);
-                let (mx, _) = ProtoDns::parse_name(data, offset + 2)?;
+                let (mx, _) = ConntrackDns::parse_name(data, offset + 2)?;
                 NetDnsRecordData::MX( NetDnsRecordDataMx {
                     pref,
                     mx: mx.to_vec().into()
@@ -388,7 +388,7 @@ impl ProtoDns {
                 let priority = u16::from_be_bytes(data[offset     .. offset + 2].try_into().unwrap());
                 let weight   = u16::from_be_bytes(data[offset + 2 .. offset + 4].try_into().unwrap());
                 let port     = u16::from_be_bytes(data[offset + 4 .. offset + 6].try_into().unwrap());
-                let (target, _) = ProtoDns::parse_name(data, offset + 6)?;
+                let (target, _) = ConntrackDns::parse_name(data, offset + 6)?;
                 NetDnsRecordData::SRV(NetDnsRecordDataSrv { priority, weight, port, target: target.to_vec().into() })
             }
             _ => NetDnsRecordData::Other(data[offset..offset + rlen as usize].to_vec())
@@ -396,8 +396,8 @@ impl ProtoDns {
 
         let rr = NetDnsRecord {
             name: name.to_vec().into(),
-            r#type: ProtoDns::rr_type_to_enum(qtype)?,
-            class: ProtoDns::rr_class_to_enum(qclass)?,
+            r#type: ConntrackDns::rr_type_to_enum(qtype)?,
+            class: ConntrackDns::rr_class_to_enum(qclass)?,
             ttl,
             data,
         };
@@ -438,7 +438,7 @@ impl ProtoDns {
         }
 
         // Parse query section
-        let (qname, mut offset) = ProtoDns::parse_name(data, 12)?;
+        let (qname, mut offset) = ConntrackDns::parse_name(data, 12)?;
 
         if data.len() < offset + 4 {
             return Err(ParseErr::Invalid("Query header truncated"));
@@ -461,7 +461,7 @@ impl ProtoDns {
             server_port: self.server_port,
             direction: dir,
             id,
-            response_code: ProtoDns::rcode_to_enum(rcode),
+            response_code: ConntrackDns::rcode_to_enum(rcode),
             is_response,
             opcode,
             aa,
@@ -476,8 +476,8 @@ impl ProtoDns {
             authority_count,
             additional_count,
             qname: qname.to_vec().into(),
-            qtype: ProtoDns::rr_type_to_enum(qtype)?,
-            qclass: ProtoDns::rr_class_to_enum(qclass)?,
+            qtype: ConntrackDns::rr_type_to_enum(qtype)?,
+            qclass: ConntrackDns::rr_class_to_enum(qclass)?,
             answers: None,
             authorities: None,
             additionals: None,
@@ -486,7 +486,7 @@ impl ProtoDns {
         if answer_count > 0 {
             let mut answers = Vec::with_capacity(answer_count as usize);
             for _i in 0..answer_count {
-                let (rr, new_offset) = ProtoDns::parse_rr(data, offset)?;
+                let (rr, new_offset) = ConntrackDns::parse_rr(data, offset)?;
                 offset = new_offset;
                 answers.push(rr);
             }
@@ -496,7 +496,7 @@ impl ProtoDns {
         if authority_count > 0 {
             let mut authorities = Vec::with_capacity(authority_count as usize);
             for _i in 0..authority_count {
-                let (rr, new_offset) = ProtoDns::parse_rr(data, offset)?;
+                let (rr, new_offset) = ConntrackDns::parse_rr(data, offset)?;
                 offset = new_offset;
                 authorities.push(rr);
             }
@@ -506,7 +506,7 @@ impl ProtoDns {
         if additional_count > 0 {
             let mut additionals = Vec::with_capacity(additional_count as usize);
             for _i in 0..additional_count {
-                let (rr, new_offset) = ProtoDns::parse_rr(data, offset)?;
+                let (rr, new_offset) = ConntrackDns::parse_rr(data, offset)?;
                 offset = new_offset;
                 additionals.push(rr);
             }
@@ -589,7 +589,7 @@ impl ProtoDns {
 }
 
 pub struct ProtoDnsUdp {
-    ct: ConntrackTableUnique<ProtoDns>,
+    ct: ConntrackTableUnique<ConntrackDns>,
 }
 
 impl ProtoPktProcessor for ProtoDnsUdp {
@@ -611,7 +611,7 @@ impl ProtoPktProcessor for ProtoDnsUdp {
         let (ce, ce_dir) = self.ct.get(info.parent_ce().unwrap());
 
         let mut ce_locked = ce.lock().unwrap();
-        let dns = ce_locked.get_or_insert_with(|| ProtoDns::new(infos, "udp"));
+        let dns = ce_locked.get_or_insert_with(|| ConntrackDns::new(infos, "udp"));
 
         dns.parse_message(pkt, ce_dir)
     }
@@ -620,7 +620,7 @@ impl ProtoPktProcessor for ProtoDnsUdp {
 
 pub struct ProtoDnsTcp {
     tcp_bytes: Option<u32>,
-    dns: ProtoDns
+    dns: ConntrackDns
 }
 
 impl PktStreamProcessor for ProtoDnsTcp {
@@ -630,7 +630,7 @@ impl PktStreamProcessor for ProtoDnsTcp {
 
         Self {
             tcp_bytes: None,
-            dns: ProtoDns::new(infos, "tcp"),
+            dns: ConntrackDns::new(infos, "tcp"),
 
         }
     }
@@ -674,10 +674,10 @@ mod test {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0xC0, 26, 0, 0, 0, 0 ];
 
-        let (name, _off) = ProtoDns::parse_name(&msg, 20).unwrap();
+        let (name, _off) = ConntrackDns::parse_name(&msg, 20).unwrap();
         assert!(name.eq_ignore_ascii_case(b"F.ISI.ARPA"));
 
-        let (name, _off) = ProtoDns::parse_name(&msg, 40).unwrap();
+        let (name, _off) = ConntrackDns::parse_name(&msg, 40).unwrap();
         assert!(name.eq_ignore_ascii_case(b"FOO.F.ISI.ARPA"));
 
     }

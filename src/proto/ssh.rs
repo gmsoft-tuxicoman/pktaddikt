@@ -52,6 +52,7 @@ pub struct ProtoSshStateAlgos {
 #[derive(Default)]
 pub struct ProtoSshStateInfo {
 
+    version: Option<EventStr>,
     pkt_len: Option<u32>,
     encrypted: bool,
     algos: Option<ProtoSshStateAlgos>,
@@ -66,65 +67,37 @@ pub struct ProtoSsh {
     service_accept_seen: bool,
     ts: Option<PktTime>,
 
+    // Created on the first packet, None again once the event is sent
     evt_pload: Option<NetSshSession>,
 
 }
 
 impl PktStreamProcessor for ProtoSsh {
 
-    fn new(infos: &PktInfoStack) -> Self {
-
-        let conn_info = infos.get_conn_info();
-
-        let evt_pload = NetSshSession {
-            conn_id: infos.get_conn_id().unwrap().clone(),
-            server_addr: conn_info.dst_host.unwrap().clone(),
-            server_port: conn_info.dst_port.unwrap().clone(),
-            server_version: None,
-            client_addr: conn_info.src_host.unwrap().clone(),
-            client_port: conn_info.src_port.unwrap().clone(),
-            client_version: None,
-            kex_algorithm: None,
-            server_host_key_algorithm: None,
-            host_key_fingerprint: None,
-            encryption_algorithm_client_to_server: None,
-            mac_algorithm_client_to_server: None,
-            compression_algorithm_client_to_server: None,
-            encryption_algorithm_server_to_client: None,
-            mac_algorithm_server_to_client: None,
-            compression_algorithm_server_to_client: None,
-
-            authentication_failed: 0,
-            authentication_succeeded: None,
-
-        };
-
+    fn new(_infos: &PktInfoStack) -> Self {
         Self {
             state: Default::default(),
             service_accept_len: None,
             encrypted_msg_count: 0,
             service_accept_seen: false,
             ts: None,
-            evt_pload: Some(evt_pload),
+            evt_pload: None,
         }
     }
 
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
-        if ! MessageBus::event_has_subscribers(EventKind::NetSshSession) || self.evt_pload.is_none() {
+        if ! MessageBus::event_has_subscribers(EventKind::NetSshSession) || (self.ts.is_some() && self.evt_pload.is_none()) {
             return Err(ParseErr::Stop);
         }
 
-        if dir == ConntrackDirection::Reverse && self.state[1].encrypted {
-            // We are trying to find out about auth success/failure by looking at encrypted msg len
-            // Once we detect auth success or we bail out, issue Err::Stop to stop processing the
-            // stream
-            return self.process_encrypted_server_msg(&mut parser);
-        }
-
-        let state = &mut self.state[dir as usize];
-
-        if state.encrypted {
+        if self.state[dir as usize].encrypted {
+            if dir != flow.client_dir() {
+                // We are trying to find out about auth success/failure by looking at encrypted msg len
+                // Once we detect auth success or we bail out, issue Err::Stop to stop processing the
+                // stream
+                return self.process_encrypted_server_msg(&mut parser);
+            }
             // Connection is encrypted, nothing to do but wait for both sides to encrypt
             parser.skip(parser.remaining_len())?;
             return Ok(());
@@ -132,21 +105,27 @@ impl PktStreamProcessor for ProtoSsh {
 
         if self.ts.is_none() {
             self.ts = Some(parser.timestamp());
+            self.evt_pload = Some(ProtoSsh::new_event(flow));
         }
 
-        let evt_pload = self.evt_pload.as_mut().unwrap();
+        // The client direction can change while parsing, refresh the event in any case
+        let ret = self.process_handshake(dir, parser, flow);
+        self.update_event(flow);
+        ret
+    }
+
+}
+
+impl ProtoSsh {
+
+    fn process_handshake(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
+
+        let state = &mut self.state[dir as usize];
 
         // Parse Version string first
-        if dir == ConntrackDirection::Forward {
-            if evt_pload.client_version.is_none() {
-                evt_pload.client_version = ProtoSsh::parse_version(parser)?;
-                return Ok(());
-            }
-        } else {
-            if evt_pload.server_version.is_none() {
-                evt_pload.server_version = ProtoSsh::parse_version(parser)?;
-                return Ok(());
-            }
+        if state.version.is_none() {
+            state.version = ProtoSsh::parse_version(parser)?;
+            return Ok(());
         }
 
         // It's the binary protocol after version exchange
@@ -183,23 +162,28 @@ impl PktStreamProcessor for ProtoSsh {
 
         match msg_type {
             20 => { // SSH_MSG_KEXINIT
-                self.parse_kexinit(dir, &mut bin_pkt)?;
+                ProtoSsh::parse_kexinit(state, &mut bin_pkt)?;
 
             },
             21 => { // SSH_MSG_NEWKEYS
                 trace!("Connection encryption started");
-                evt_pload.authentication_succeeded = Some(false);
+                self.evt_pload.as_mut().unwrap().authentication_succeeded = Some(false);
                 state.encrypted = true;
             },
-            31 | 33 if dir == ConntrackDirection::Reverse => {
+            30 | 32 | 34 => {
+                // Key exchange messages sent by the client
+                flow.set_client_dir(dir);
+            },
+            31 | 33 => {
                 // SSH_MSG_KEXDH_REPLY / SSH_MSG_KEX_ECDH_REPLY (31) / SSH_MSG_KEX_DH_GEX_REPLY (33)
-                // First field is the server host key blob
+                // Sent by the server, first field is the server host key blob
+                flow.set_client_dir(dir.opposite());
                 let key_len = bin_pkt.read_u32_be()?;
                 let key_blob = bin_pkt.read(key_len)?;
                 let hash = Sha256::digest(&*key_blob);
                 let fingerprint = format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(hash));
                 trace!("SSH host key fingerprint: {}", fingerprint);
-                evt_pload.host_key_fingerprint = Some(EventStr::from(fingerprint.as_bytes()));
+                self.evt_pload.as_mut().unwrap().host_key_fingerprint = Some(EventStr::from(fingerprint.as_bytes()));
             },
             _ => {
                 trace!("Ignoring unknown message type {}", msg_type);
@@ -209,10 +193,63 @@ impl PktStreamProcessor for ProtoSsh {
         Ok(())
     }
 
-}
+    fn new_event(flow: &ConntrackFlow) -> NetSshSession {
 
-impl ProtoSsh {
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
+        NetSshSession {
+            conn_id: flow.conn_id.clone(),
+            server_addr,
+            server_port,
+            server_version: None,
+            client_addr,
+            client_port,
+            client_version: None,
+            kex_algorithm: None,
+            server_host_key_algorithm: None,
+            host_key_fingerprint: None,
+            encryption_algorithm_client_to_server: None,
+            mac_algorithm_client_to_server: None,
+            compression_algorithm_client_to_server: None,
+            encryption_algorithm_server_to_client: None,
+            mac_algorithm_server_to_client: None,
+            compression_algorithm_server_to_client: None,
 
+            authentication_failed: 0,
+            authentication_succeeded: None,
+        }
+    }
+
+    // Fill the client and server fields of the event according to the current client direction
+    fn update_event(&mut self, flow: &ConntrackFlow) {
+
+        let evt_pload = self.evt_pload.as_mut().unwrap();
+        let client = &self.state[flow.client_dir() as usize];
+        let server = &self.state[flow.client_dir().opposite() as usize];
+
+        (evt_pload.client_addr, evt_pload.client_port) = flow.client();
+        (evt_pload.server_addr, evt_pload.server_port) = flow.server();
+        evt_pload.client_version = client.version.clone();
+        evt_pload.server_version = server.version.clone();
+
+        if let (Some(client), Some(server)) = (&client.algos, &server.algos) {
+            // We know both client and server algos. Let's see which one will be used
+
+            // Common algo
+            evt_pload.kex_algorithm = ProtoSsh::algo_selection(&client.kex_algorithms, &server.kex_algorithms);
+            evt_pload.server_host_key_algorithm = ProtoSsh::algo_selection(&client.server_host_key_algorithms, &server.server_host_key_algorithms);
+
+            // From the client perspective
+            evt_pload.encryption_algorithm_client_to_server = ProtoSsh::algo_selection(&client.encryption_algorithms_client_to_server, &server.encryption_algorithms_client_to_server);
+            evt_pload.mac_algorithm_client_to_server = ProtoSsh::algo_selection(&client.mac_algorithms_client_to_server, &server.mac_algorithms_client_to_server);
+            evt_pload.compression_algorithm_client_to_server = ProtoSsh::algo_selection(&client.compression_algorithms_client_to_server, &server.compression_algorithms_client_to_server);
+
+            // From the server perspective
+            evt_pload.encryption_algorithm_server_to_client = ProtoSsh::algo_selection(&client.encryption_algorithms_server_to_client, &server.encryption_algorithms_server_to_client);
+            evt_pload.mac_algorithm_server_to_client = ProtoSsh::algo_selection(&client.mac_algorithms_server_to_client, &server.mac_algorithms_server_to_client);
+            evt_pload.compression_algorithm_server_to_client = ProtoSsh::algo_selection(&client.compression_algorithms_server_to_client, &server.compression_algorithms_server_to_client);
+        }
+    }
 
     fn process_encrypted_server_msg(&mut self, parser: &mut PktStreamParser) -> Result<(), ParseErr> {
 
@@ -331,9 +368,7 @@ impl ProtoSsh {
 
     }
 
-    fn parse_kexinit(&mut self, dir: ConntrackDirection, parser: &mut Packet) -> Result<(), ParseErr> {
-
-        let state = &mut self.state[dir as usize];
+    fn parse_kexinit(state: &mut ProtoSshStateInfo, parser: &mut Packet) -> Result<(), ParseErr> {
 
         parser.skip(16)?; // Cookie
 
@@ -362,29 +397,6 @@ impl ProtoSsh {
         };
 
         state.algos = Some(algos);
-
-
-        if let (Some(client), Some(server)) = (&self.state[0].algos, &self.state[1].algos) {
-            // We know both client and server algos. Let's see which one will be used
-    
-            let evt_pload = self.evt_pload.as_mut().unwrap();
-
-            // Common algo
-            evt_pload.kex_algorithm = ProtoSsh::algo_selection(&client.kex_algorithms, &server.kex_algorithms);
-            evt_pload.server_host_key_algorithm = ProtoSsh::algo_selection(&client.server_host_key_algorithms, &server.server_host_key_algorithms);
-
-            // From the client perspective
-            evt_pload.encryption_algorithm_client_to_server = ProtoSsh::algo_selection(&client.encryption_algorithms_client_to_server, &server.encryption_algorithms_client_to_server);
-            evt_pload.mac_algorithm_client_to_server = ProtoSsh::algo_selection(&client.mac_algorithms_client_to_server, &server.mac_algorithms_client_to_server);
-            evt_pload.compression_algorithm_client_to_server = ProtoSsh::algo_selection(&client.compression_algorithms_client_to_server, &server.compression_algorithms_client_to_server);
-
-            // From the server perspective
-            evt_pload.encryption_algorithm_server_to_client = ProtoSsh::algo_selection(&client.encryption_algorithms_server_to_client, &server.encryption_algorithms_server_to_client);
-            evt_pload.mac_algorithm_server_to_client = ProtoSsh::algo_selection(&client.mac_algorithms_server_to_client, &server.mac_algorithms_server_to_client);
-            evt_pload.compression_algorithm_server_to_client = ProtoSsh::algo_selection(&client.compression_algorithms_server_to_client, &server.compression_algorithms_server_to_client);
-
-        }
-
 
         Ok(())
     }

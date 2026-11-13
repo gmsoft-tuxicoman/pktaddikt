@@ -56,7 +56,7 @@ enum ProtoSunRpcTcpState {
     Body,
 }
 
-pub struct ProtoSunRpc {
+pub struct ConntrackSunRpc {
 
     conn_id: UniqueId,
     conn_info: PktConnInfo,
@@ -73,7 +73,7 @@ enum ProtoSunRpcProg {
     Mount(ProtoMount),
 }
 
-impl ProtoSunRpc {
+impl ConntrackSunRpc {
 
     pub fn new(infos: &PktInfoStack) -> Self {
         Self {
@@ -287,7 +287,7 @@ impl ProtoSunRpc {
 
 pub struct ProtoSunRpcUdp {
 
-    ct: ConntrackTableUnique<ProtoSunRpc>,
+    ct: ConntrackTableUnique<ConntrackSunRpc>,
 }
 
 impl ProtoPktProcessor for ProtoSunRpcUdp {
@@ -305,7 +305,7 @@ impl ProtoPktProcessor for ProtoSunRpcUdp {
         let (ce, _) = self.ct.get(info.parent_ce().unwrap());
 
         let mut ce_locked = ce.lock().unwrap();
-        let rpc = ce_locked.get_or_insert_with(|| ProtoSunRpc::new(infos));
+        let rpc = ce_locked.get_or_insert_with(|| ConntrackSunRpc::new(infos));
 
 
         rpc.process_message(pkt.to_parser())
@@ -315,7 +315,7 @@ impl ProtoPktProcessor for ProtoSunRpcUdp {
 }
 
 pub struct ProtoSunRpcTcp {
-    rpc: ProtoSunRpc,
+    rpc: ConntrackSunRpc,
     state: [ProtoSunRpcTcpState;2],
     frag_len: [u32;2],
 }
@@ -325,7 +325,7 @@ impl PktStreamProcessor for ProtoSunRpcTcp {
 
     fn new(infos: &PktInfoStack) -> Self {
         Self {
-            rpc: ProtoSunRpc::new(infos),
+            rpc: ConntrackSunRpc::new(infos),
             state: [ProtoSunRpcTcpState::Header, ProtoSunRpcTcpState::Header],
             frag_len: [0, 0],
         }

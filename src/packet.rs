@@ -208,6 +208,11 @@ impl PktInfo {
         }
     }
 
+    // The parent conntrack itself, for protocols that use its data
+    pub fn parent_ce_ref(&self) -> Option<(&ConntrackRef, ConntrackDirection)> {
+        self.parent_ce.as_ref().map(|(p, d)| (p, *d))
+    }
+
     pub fn ce_dir(&self) -> Option<ConntrackDirection> {
 
         match self.parent_ce {

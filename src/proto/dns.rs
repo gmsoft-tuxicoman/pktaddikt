@@ -5,7 +5,7 @@ use crate::event::{Event, EventStr, EventPayload, EventKind};
 use crate::messagebus::MessageBus;
 use crate::base::UniqueId;
 use crate::stream::{PktStreamProcessor, PktStreamParser};
-use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData, ConntrackFlow};
+use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 
 use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -174,31 +174,10 @@ pub struct NetDnsMessage {
     pub additionals: Option<Vec<NetDnsRecord>>,
 }
 
-#[derive(Debug)]
-pub struct ConntrackDns {
-    conn_id: UniqueId,
-    client_addr: IpAddr,
-    client_port: u16,
-    server_addr: IpAddr,
-    server_port: u16,
-    proto: &'static str,
-}
+// DNS parsing shared by UDP and TCP
+pub struct ProtoDns;
 
-impl ConntrackData for ConntrackDns {}
-
-impl ConntrackDns {
-
-    pub fn new(infos: &PktInfoStack, proto: &'static str) -> Self {
-        let conn_info = infos.get_conn_info();
-        Self {
-            conn_id: infos.get_conn_id().unwrap().clone(),
-            client_addr: conn_info.src_host.unwrap(),
-            client_port: conn_info.src_port.unwrap(),
-            server_addr: conn_info.dst_host.unwrap(),
-            server_port: conn_info.dst_port.unwrap(),
-            proto,
-        }
-    }
+impl ProtoDns {
 
     fn rr_type_to_enum(rr_type: u16) -> Result<NetDnsRecordType, ParseErr> {
         match rr_type {
@@ -282,7 +261,7 @@ impl ConntrackDns {
     }
 
     fn parse_rr(data: &[u8], offset: usize) -> Result<(NetDnsRecord, usize), ParseErr> {
-        let (name, mut offset) = ConntrackDns::parse_name(data, offset)?;
+        let (name, mut offset) = ProtoDns::parse_name(data, offset)?;
 
         if data.len() < offset + 10 {
             debug!("Record truncated");
@@ -311,17 +290,17 @@ impl ConntrackDns {
                 NetDnsRecordData::A(Ipv4Addr::new(data[offset], data[offset + 1], data[offset + 2], data[offset + 3]))
             }
             2 => {
-                let (ns, _) = ConntrackDns::parse_name(data, offset)?;
+                let (ns, _) = ProtoDns::parse_name(data, offset)?;
                 NetDnsRecordData::NS(ns.to_vec().into())
             }
             5 => {
-                let (cname, _) = ConntrackDns::parse_name(data, offset)?;
+                let (cname, _) = ProtoDns::parse_name(data, offset)?;
                 NetDnsRecordData::CNAME(cname.to_vec().into())
             }
             6 => {
-                let (mname, new_offset) = ConntrackDns::parse_name(data, offset)?;
+                let (mname, new_offset) = ProtoDns::parse_name(data, offset)?;
                 offset = new_offset;
-                let (rname, new_offset) = ConntrackDns::parse_name(data, offset)?;
+                let (rname, new_offset) = ProtoDns::parse_name(data, offset)?;
                 offset = new_offset;
                 if data.len() < offset + 20 {
                     return Err(ParseErr::Invalid("SOA record rdata too short"));
@@ -347,7 +326,7 @@ impl ConntrackDns {
                 })
             }
             12 => {
-                let (ptr, _) = ConntrackDns::parse_name(data, offset)?;
+                let (ptr, _) = ProtoDns::parse_name(data, offset)?;
                 NetDnsRecordData::PTR(ptr.to_vec().into())
             }
             15 => {
@@ -355,7 +334,7 @@ impl ConntrackDns {
                     return Err(ParseErr::Invalid("MX record rdata too short"));
                 }
                 let pref = ((data[offset] as u16) << 8) + (data[offset + 1] as u16);
-                let (mx, _) = ConntrackDns::parse_name(data, offset + 2)?;
+                let (mx, _) = ProtoDns::parse_name(data, offset + 2)?;
                 NetDnsRecordData::MX( NetDnsRecordDataMx {
                     pref,
                     mx: mx.to_vec().into()
@@ -390,7 +369,7 @@ impl ConntrackDns {
                 let priority = u16::from_be_bytes(data[offset     .. offset + 2].try_into().unwrap());
                 let weight   = u16::from_be_bytes(data[offset + 2 .. offset + 4].try_into().unwrap());
                 let port     = u16::from_be_bytes(data[offset + 4 .. offset + 6].try_into().unwrap());
-                let (target, _) = ConntrackDns::parse_name(data, offset + 6)?;
+                let (target, _) = ProtoDns::parse_name(data, offset + 6)?;
                 NetDnsRecordData::SRV(NetDnsRecordDataSrv { priority, weight, port, target: target.to_vec().into() })
             }
             _ => NetDnsRecordData::Other(data[offset..offset + rlen as usize].to_vec())
@@ -398,8 +377,8 @@ impl ConntrackDns {
 
         let rr = NetDnsRecord {
             name: name.to_vec().into(),
-            r#type: ConntrackDns::rr_type_to_enum(qtype)?,
-            class: ConntrackDns::rr_class_to_enum(qclass)?,
+            r#type: ProtoDns::rr_type_to_enum(qtype)?,
+            class: ProtoDns::rr_class_to_enum(qclass)?,
             ttl,
             data,
         };
@@ -409,7 +388,7 @@ impl ConntrackDns {
 
     }
 
-    fn parse_message(&mut self, parser: &mut Packet, dir: ConntrackDirection) -> Result<(), ParseErr> {
+    fn parse_message(parser: &mut Packet, dir: ConntrackDirection, flow: &mut ConntrackFlow, proto: &'static str) -> Result<(), ParseErr> {
 
         let data = parser.remaining_data();
 
@@ -421,6 +400,7 @@ impl ConntrackDns {
         let id = u16::from_be_bytes(data[0..2].try_into().unwrap());
         let rcode = data[3] & 0xF;
         let is_response = data[2] & 0x80 == 0x80;
+        flow.set_client_dir(if is_response { dir.opposite() } else { dir });
         let opcode = (data[2] >> 3) & 0x0F;
         let aa = data[2] & 0x04 != 0;
         let tc = data[2] & 0x02 != 0;
@@ -440,7 +420,7 @@ impl ConntrackDns {
         }
 
         // Parse query section
-        let (qname, mut offset) = ConntrackDns::parse_name(data, 12)?;
+        let (qname, mut offset) = ProtoDns::parse_name(data, 12)?;
 
         if data.len() < offset + 4 {
             return Err(ParseErr::Invalid("Query header truncated"));
@@ -454,16 +434,18 @@ impl ConntrackDns {
         offset += 2;
 
 
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         let mut evt_pload = NetDnsMessage {
-            conn_id: self.conn_id.clone(),
-            proto: self.proto,
-            client_addr: self.client_addr,
-            client_port: self.client_port,
-            server_addr: self.server_addr,
-            server_port: self.server_port,
+            conn_id: flow.conn_id.clone(),
+            proto,
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             direction: dir,
             id,
-            response_code: ConntrackDns::rcode_to_enum(rcode),
+            response_code: ProtoDns::rcode_to_enum(rcode),
             is_response,
             opcode,
             aa,
@@ -478,8 +460,8 @@ impl ConntrackDns {
             authority_count,
             additional_count,
             qname: qname.to_vec().into(),
-            qtype: ConntrackDns::rr_type_to_enum(qtype)?,
-            qclass: ConntrackDns::rr_class_to_enum(qclass)?,
+            qtype: ProtoDns::rr_type_to_enum(qtype)?,
+            qclass: ProtoDns::rr_class_to_enum(qclass)?,
             answers: None,
             authorities: None,
             additionals: None,
@@ -488,7 +470,7 @@ impl ConntrackDns {
         if answer_count > 0 {
             let mut answers = Vec::with_capacity(answer_count as usize);
             for _i in 0..answer_count {
-                let (rr, new_offset) = ConntrackDns::parse_rr(data, offset)?;
+                let (rr, new_offset) = ProtoDns::parse_rr(data, offset)?;
                 offset = new_offset;
                 answers.push(rr);
             }
@@ -498,7 +480,7 @@ impl ConntrackDns {
         if authority_count > 0 {
             let mut authorities = Vec::with_capacity(authority_count as usize);
             for _i in 0..authority_count {
-                let (rr, new_offset) = ConntrackDns::parse_rr(data, offset)?;
+                let (rr, new_offset) = ProtoDns::parse_rr(data, offset)?;
                 offset = new_offset;
                 authorities.push(rr);
             }
@@ -508,7 +490,7 @@ impl ConntrackDns {
         if additional_count > 0 {
             let mut additionals = Vec::with_capacity(additional_count as usize);
             for _i in 0..additional_count {
-                let (rr, new_offset) = ConntrackDns::parse_rr(data, offset)?;
+                let (rr, new_offset) = ProtoDns::parse_rr(data, offset)?;
                 offset = new_offset;
                 additionals.push(rr);
             }
@@ -590,16 +572,12 @@ impl ConntrackDns {
 
 }
 
-pub struct ProtoDnsUdp {
-    ct: ConntrackTableUnique<ConntrackDns>,
-}
+pub struct ProtoDnsUdp {}
 
 impl ProtoPktProcessor for ProtoDnsUdp {
 
     fn new() -> Self {
-        Self {
-            ct: ConntrackTableUnique::new(),
-        }
+        Self {}
     }
 
     // DNS over UDP
@@ -609,36 +587,28 @@ impl ProtoPktProcessor for ProtoDnsUdp {
             return Ok(());
         }
 
-        let info = infos.proto_last();
-        let (ce, ce_dir) = self.ct.get(info.parent_ce().unwrap());
-
-        let mut ce_locked = ce.lock().unwrap();
-        let dns = ce_locked.get_or_insert_with(|| ConntrackDns::new(infos, "udp"));
-
-        dns.parse_message(pkt, ce_dir)
+        // Nothing to track across messages, only the UDP flow is needed
+        let (parent, dir) = infos.proto_last().parent_ce_ref().unwrap();
+        let mut parent_locked = parent.lock().unwrap();
+        ProtoDns::parse_message(pkt, dir, parent_locked.flow().unwrap(), "udp")
     }
 
 }
 
 pub struct ProtoDnsTcp {
     tcp_bytes: Option<u32>,
-    dns: ConntrackDns
 }
 
 impl PktStreamProcessor for ProtoDnsTcp {
 
-    fn new(infos: &PktInfoStack) -> Self {
-
-
+    fn new(_infos: &PktInfoStack) -> Self {
         Self {
             tcp_bytes: None,
-            dns: ConntrackDns::new(infos, "tcp"),
-
         }
     }
 
     // DNS over TCP
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         if ! (MessageBus::event_has_subscribers(EventKind::NetDnsMessage)) {
             return Err(ParseErr::Stop);
@@ -646,7 +616,7 @@ impl PktStreamProcessor for ProtoDnsTcp {
 
         if let Some(msg_size) = self.tcp_bytes {
             let mut data = parser.sub_packet(msg_size)?;
-            if self.dns.parse_message(&mut data, dir) == Err(ParseErr::Truncated) {
+            if ProtoDns::parse_message(&mut data, dir, flow, "tcp") == Err(ParseErr::Truncated) {
                 return Err(ParseErr::Invalid("DNS over TCP message incomplete"));
             }
             self.tcp_bytes = None;
@@ -676,10 +646,10 @@ mod test {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             0, 0, 0, 0, 0xC0, 26, 0, 0, 0, 0 ];
 
-        let (name, _off) = ConntrackDns::parse_name(&msg, 20).unwrap();
+        let (name, _off) = ProtoDns::parse_name(&msg, 20).unwrap();
         assert!(name.eq_ignore_ascii_case(b"F.ISI.ARPA"));
 
-        let (name, _off) = ConntrackDns::parse_name(&msg, 40).unwrap();
+        let (name, _off) = ProtoDns::parse_name(&msg, 40).unwrap();
         assert!(name.eq_ignore_ascii_case(b"FOO.F.ISI.ARPA"));
 
     }

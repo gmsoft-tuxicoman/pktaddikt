@@ -1,5 +1,5 @@
 use crate::base::{Parser, ParseErr};
-use crate::packet::PktConnInfo;
+use crate::conntrack::ConntrackFlow;
 use crate::base::UniqueId;
 use crate::proto::sunrpc::xdr::*;
 use crate::event::{EventRef, EventKind, EventStr, Event, EventPayload};
@@ -33,32 +33,24 @@ pub struct NetMountReplyMnt {
 }
 
 
-pub struct ProtoMount {
-
-    conn_id: UniqueId,
-    conn_info: PktConnInfo
-
-}
+pub struct ProtoMount {}
 
 impl ProtoMount {
 
-    pub fn new(conn_id: &UniqueId, conn_info: PktConnInfo, version: u32) -> Option<Self> {
+    pub fn new(version: u32) -> Option<Self> {
 
         if version > 3 {
             debug!("Only support for Mount version up to 3 for now ... patch welcome");
             return None;
         }
 
-        Some(Self {
-            conn_id: conn_id.clone(),
-            conn_info: conn_info.clone()
-        })
+        Some(Self {})
     }
 
-    pub fn parse_call<T: Parser>(&self, xid: u32, proc: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    pub fn parse_call<T: Parser>(&self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         match proc {
-            1 => self.mnt_call(xid, parser),
+            1 => self.mnt_call(xid, flow, parser),
             3 => self.umnt_call(xid, parser),
             _ => Err(ParseErr::Invalid("Unknown MOUNT procedure called"))
         }
@@ -73,7 +65,7 @@ impl ProtoMount {
         }
     }
 
-    fn mnt_call<T: Parser>(&self, _xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn mnt_call<T: Parser>(&self, _xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetMountCallMnt) &&
            ! MessageBus::event_has_subscribers(EventKind::NetMountReplyMnt) {
@@ -83,12 +75,14 @@ impl ProtoMount {
         let timestamp = parser.timestamp();
         let path = read_opaque(parser)?;
         trace!("Requesting mount {}", String::from_utf8_lossy(&path));
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         let evt_pload = NetMountCallMnt {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.conn_info.src_host.unwrap(),
-            client_port: self.conn_info.src_port.unwrap(),
-            server_addr: self.conn_info.dst_host.unwrap(),
-            server_port: self.conn_info.dst_port.unwrap(),
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             path: path.into(),
         };
 
@@ -114,7 +108,7 @@ impl ProtoMount {
 
         let evt_pload = NetMountReplyMnt {
             status,
-            conn_id: self.conn_id.clone(),
+            conn_id: call_pload.conn_id.clone(),
             client_addr: call_pload.client_addr,
             client_port: call_pload.client_port,
             server_addr: call_pload.server_addr,

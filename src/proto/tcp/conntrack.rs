@@ -136,7 +136,7 @@ impl ConntrackTcp {
                 tot_pkts: 0,
                 missed_bytes: 0,
             },
-            stream: PktStream::new(proto, infos).map(Box::new),
+            stream: PktStream::new(proto).map(Box::new),
             state: TcpState::New,
             start_ts: None,
             last_ts: PktTime::from_micros(0),

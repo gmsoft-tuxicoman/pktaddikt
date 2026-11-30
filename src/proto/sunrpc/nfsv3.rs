@@ -2,7 +2,7 @@ use crate::base::{Parser, ParseErr};
 use crate::event::{EventStr, EventKind, Event, EventPayload, EventRef};
 use crate::messagebus::MessageBus;
 use crate::base::UniqueId;
-use crate::packet::PktConnInfo;
+use crate::conntrack::ConntrackFlow;
 use crate::proto::sunrpc::xdr::*;
 use crate::blob::Blob;
 
@@ -281,13 +281,7 @@ pub struct NetNfsV3ReplyReaddirplus {
 
 pub struct ProtoNfsV3 {
 
-    conn_id: UniqueId,
-    conn_info: PktConnInfo,
     blobs: HashMap<Vec<u8>, Blob>,
-    server_addr: Option<IpAddr>,
-    server_port: Option<u16>,
-    client_addr: Option<IpAddr>,
-    client_port: Option<u16>,
 
 }
 
@@ -306,47 +300,33 @@ pub struct ProtoNfsV3Fattr {
 
 impl ProtoNfsV3 {
 
-    pub fn new(conn_id: &UniqueId, conn_info: PktConnInfo) -> Self {
+    pub fn new() -> Self {
 
         Self {
-            conn_id: conn_id.clone(),
-            conn_info: conn_info.clone(),
             blobs: HashMap::new(),
-            server_addr: None,
-            server_port: None,
-            client_addr: None,
-            client_port: None,
         }
     }
 
-    pub fn parse_call<T: Parser>(&mut self, xid: u32, proc: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
-
-        if self.server_addr.is_none() {
-            // ConnInfo will be in the right direction for the first call/reply
-            self.client_addr = self.conn_info.src_host;
-            self.client_port = self.conn_info.src_port;
-            self.server_addr = self.conn_info.dst_host;
-            self.server_port = self.conn_info.dst_port;
-        }
+    pub fn parse_call<T: Parser>(&mut self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         match proc {
             1 => Ok(None), // GETATTR
             2 => Ok(None), // SETATTR
-            3 => self.lookup_call(xid, parser),
+            3 => self.lookup_call(xid, flow, parser),
             4 => Ok(None), // ACCESS
             5 => Ok(None), // READLINK
-            6 => self.read_call(xid, parser),
-            7 => self.write_call(xid, parser),
-            8 => self.create_call(xid, parser),
-            9 => self.mkdir_call(xid, parser),
-            10 => self.symlink_call(xid, parser),
+            6 => self.read_call(xid, flow, parser),
+            7 => self.write_call(xid, flow, parser),
+            8 => self.create_call(xid, flow, parser),
+            9 => self.mkdir_call(xid, flow, parser),
+            10 => self.symlink_call(xid, flow, parser),
             11 => Ok(None), // MKNOD
-            12 => self.remove_call(xid, parser),
-            13 => self.rmdir_call(xid, parser),
-            14 => self.rename_call(xid, parser),
-            15 => self.link_call(xid, parser),
+            12 => self.remove_call(xid, flow, parser),
+            13 => self.rmdir_call(xid, flow, parser),
+            14 => self.rename_call(xid, flow, parser),
+            15 => self.link_call(xid, flow, parser),
             16 => Ok(None), // READDIR
-            17 => self.readdirplus_call(xid, parser),
+            17 => self.readdirplus_call(xid, flow, parser),
             18 => Ok(None), // FSSTAT
             19 => Ok(None), // FSINFO
             20 => Ok(None), // PATHCONF
@@ -358,34 +338,26 @@ impl ProtoNfsV3 {
         }
     }
 
-    pub fn parse_reply<T: Parser>(&mut self, xid: u32, proc: u32, parser: &mut T, event: Option<EventRef>) -> Result<(), ParseErr> {
-
-        if self.server_addr.is_none() {
-            // ConnInfo will be in the right direction for the first call/reply
-            self.client_addr = self.conn_info.dst_host;
-            self.client_port = self.conn_info.dst_port;
-            self.server_addr = self.conn_info.src_host;
-            self.server_port = self.conn_info.src_port;
-        }
+    pub fn parse_reply<T: Parser>(&mut self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T, event: Option<EventRef>) -> Result<(), ParseErr> {
 
         match proc {
             1 => Ok(()), // GETATTR
             2 => Ok(()), // SETATTR
-            3 => self.lookup_reply(xid, parser, event),
+            3 => self.lookup_reply(xid, flow, parser, event),
             4 => Ok(()), // ACCESS
             5 => Ok(()), // READLINK
-            6 => self.read_reply(xid, parser, event),
+            6 => self.read_reply(xid, flow, parser, event),
             7 => Ok(()), // WRITE
-            8 => self.create_reply(xid, parser, event),
-            9 => self.mkdir_reply(xid, parser, event),
-            10 => self.symlink_reply(xid, parser, event),
+            8 => self.create_reply(xid, flow, parser, event),
+            9 => self.mkdir_reply(xid, flow, parser, event),
+            10 => self.symlink_reply(xid, flow, parser, event),
             11 => Ok(()), // MKNOD
-            12 => self.remove_reply(xid, parser, event),
-            13 => self.rmdir_reply(xid, parser, event),
-            14 => self.rename_reply(xid, parser, event),
-            15 => self.link_reply(xid, parser, event),
+            12 => self.remove_reply(xid, flow, parser, event),
+            13 => self.rmdir_reply(xid, flow, parser, event),
+            14 => self.rename_reply(xid, flow, parser, event),
+            15 => self.link_reply(xid, flow, parser, event),
             16 => Ok(()), // READDIR
-            17 => self.readdirplus_reply(xid, parser, event),
+            17 => self.readdirplus_reply(xid, flow, parser, event),
             18 => Ok(()), // FSSTAT
             19 => Ok(()), // FSINFO
             20 => Ok(()), // PATHCONF
@@ -397,13 +369,15 @@ impl ProtoNfsV3 {
         }
     }
 
-    fn event_base(&self, xid: u32) -> NetNfsV3Base {
+    fn event_base(flow: &ConntrackFlow, xid: u32) -> NetNfsV3Base {
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         NetNfsV3Base {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.client_addr.unwrap(),
-            client_port: self.client_port.unwrap(),
-            server_addr: self.server_addr.unwrap(),
-            server_port: self.server_port.unwrap(),
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             xid,
         }
     }
@@ -445,7 +419,7 @@ impl ProtoNfsV3 {
 
     }
 
-    fn lookup_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn lookup_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallLookup) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyLookup) {
@@ -457,7 +431,7 @@ impl ProtoNfsV3 {
         let name = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallLookup {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent,
             name: name.into(),
         };
@@ -468,7 +442,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn lookup_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn lookup_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyLookup) {
             return Ok(());
@@ -493,7 +467,7 @@ impl ProtoNfsV3 {
 
 
         let evt_pload = NetNfsV3ReplyLookup {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             parent: call_pload.parent.clone(),
             name: call_pload.name.clone(),
@@ -506,7 +480,7 @@ impl ProtoNfsV3 {
         Ok(())
     }
 
-    fn read_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn read_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallRead) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRead) &&
@@ -520,7 +494,7 @@ impl ProtoNfsV3 {
         let count = parser.read_u32_be()?;
 
         let evt_pload = NetNfsV3CallRead {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             filehandle,
             offset,
             count,
@@ -532,7 +506,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn read_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn read_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRead) &&
            ! MessageBus::blob_has_subscribers() {
@@ -560,7 +534,7 @@ impl ProtoNfsV3 {
 
 
         let evt_pload = NetNfsV3ReplyRead {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             filehandle: call_pload.filehandle.clone(),
             offset: call_pload.offset,
@@ -595,7 +569,7 @@ impl ProtoNfsV3 {
 
     }
 
-    fn create_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn create_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallCreate) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyCreate) {
@@ -627,7 +601,7 @@ impl ProtoNfsV3 {
         }
 
         let evt_pload = NetNfsV3CallCreate {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent,
             filename: name.into(),
             mode,
@@ -642,7 +616,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn create_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn create_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyCreate) {
             return Ok(());
@@ -667,7 +641,7 @@ impl ProtoNfsV3 {
         }
 
         let evt_pload = NetNfsV3ReplyCreate {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent: call_pload.parent.clone(),
             filename: call_pload.filename.clone(),
             status,
@@ -680,7 +654,7 @@ impl ProtoNfsV3 {
 
         Ok(())
     }
-    fn write_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn write_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallWrite) &&
            ! MessageBus::blob_has_subscribers() {
@@ -697,7 +671,7 @@ impl ProtoNfsV3 {
         let data = parser.sub_packet(len)?;
 
         let evt_pload = NetNfsV3CallWrite {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             filehandle: file.clone(),
         };
 
@@ -711,7 +685,7 @@ impl ProtoNfsV3 {
 
     }
 
-    fn mkdir_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn mkdir_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallMkdir) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyMkdir) {
@@ -737,7 +711,7 @@ impl ProtoNfsV3 {
         }
 
         let evt_pload = NetNfsV3CallMkdir {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent,
             dirname: dirname.into(),
             mode,
@@ -751,7 +725,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn mkdir_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn mkdir_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyMkdir) {
             return Ok(());
@@ -789,7 +763,7 @@ impl ProtoNfsV3 {
         }
 
         let evt_pload = NetNfsV3ReplyMkdir {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             parent: call_pload.parent.clone(),
             dirhandle,
@@ -806,7 +780,7 @@ impl ProtoNfsV3 {
         Ok(())
     }
 
-    fn symlink_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn symlink_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallSymlink) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplySymlink) {
@@ -843,7 +817,7 @@ impl ProtoNfsV3 {
         let to = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallSymlink {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent,
             linkname: linkname.into(),
             mode,
@@ -857,7 +831,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn symlink_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn symlink_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplySymlink) {
             return Ok(());
@@ -893,7 +867,7 @@ impl ProtoNfsV3 {
         }
 
         let evt_pload = NetNfsV3ReplySymlink {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             parent: call_pload.parent.clone(),
             linkname: call_pload.linkname.clone(),
@@ -912,7 +886,7 @@ impl ProtoNfsV3 {
         Ok(())
     }
 
-    fn remove_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn remove_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallRemove) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRemove) {
@@ -924,7 +898,7 @@ impl ProtoNfsV3 {
         let name = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallRemove {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent,
             name: name.into(),
         };
@@ -935,7 +909,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn remove_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn remove_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRemove) {
             return Ok(());
@@ -947,7 +921,7 @@ impl ProtoNfsV3 {
         let status = parser.read_u32_be()?;
 
         let evt_pload = NetNfsV3ReplyRemove {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             parent: call_pload.parent.clone(),
             name: call_pload.name.clone(),
@@ -959,7 +933,7 @@ impl ProtoNfsV3 {
         Ok(())
     }
 
-    fn rmdir_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn rmdir_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallRmdir) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRmdir) {
@@ -971,7 +945,7 @@ impl ProtoNfsV3 {
         let name = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallRmdir {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             parent,
             name: name.into(),
         };
@@ -982,7 +956,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn rmdir_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn rmdir_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRmdir) {
             return Ok(());
@@ -994,7 +968,7 @@ impl ProtoNfsV3 {
         let status = parser.read_u32_be()?;
 
         let evt_pload = NetNfsV3ReplyRmdir {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             parent: call_pload.parent.clone(),
             name: call_pload.name.clone(),
@@ -1006,7 +980,7 @@ impl ProtoNfsV3 {
         Ok(())
     }
 
-    fn rename_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn rename_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallRename) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRename) {
@@ -1020,7 +994,7 @@ impl ProtoNfsV3 {
         let to_name = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallRename {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             from_fh,
             from_name: from_name.into(),
             to_fh,
@@ -1033,7 +1007,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn rename_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn rename_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyRename) {
             return Ok(());
@@ -1045,7 +1019,7 @@ impl ProtoNfsV3 {
         let status = parser.read_u32_be()?;
 
         let evt_pload = NetNfsV3ReplyRename {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             from_fh: call_pload.from_fh.clone(),
             from_name: call_pload.from_name.clone(),
@@ -1059,7 +1033,7 @@ impl ProtoNfsV3 {
         Ok(())
     }
 
-    fn link_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn link_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallLink) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyLink) {
@@ -1072,7 +1046,7 @@ impl ProtoNfsV3 {
         let dst_name = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallLink {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             filehandle,
             dst_parent,
             dst_name: dst_name.into(),
@@ -1084,7 +1058,7 @@ impl ProtoNfsV3 {
         Ok(Some(evt))
     }
 
-    fn link_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn link_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyLink) {
             return Ok(());
@@ -1096,7 +1070,7 @@ impl ProtoNfsV3 {
         let status = parser.read_u32_be()?;
 
         let evt_pload = NetNfsV3ReplyLink {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             filehandle: call_pload.filehandle.clone(),
             dst_parent: call_pload.dst_parent.clone(),
@@ -1108,7 +1082,7 @@ impl ProtoNfsV3 {
 
         Ok(())
     }
-    fn readdirplus_call<T: Parser>(&mut self, xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn readdirplus_call<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3CallReaddirplus) &&
            ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyReaddirplus) {
@@ -1119,7 +1093,7 @@ impl ProtoNfsV3 {
         let dirhandle = read_opaque(parser)?;
 
         let evt_pload = NetNfsV3CallReaddirplus {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             dirhandle,
         };
 
@@ -1130,7 +1104,7 @@ impl ProtoNfsV3 {
 
     }
 
-    fn readdirplus_reply<T: Parser>(&mut self, xid: u32, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
+    fn readdirplus_reply<T: Parser>(&mut self, xid: u32, flow: &ConntrackFlow, parser: &mut T, call_evt: Option<EventRef>) -> Result<(), ParseErr> {
 
         if ! MessageBus::event_has_subscribers(EventKind::NetNfsV3ReplyReaddirplus) {
             return Ok(());
@@ -1177,7 +1151,7 @@ impl ProtoNfsV3 {
         }
 
         let evt_pload = NetNfsV3ReplyReaddirplus {
-            base: self.event_base(xid),
+            base: ProtoNfsV3::event_base(flow, xid),
             status,
             dirhandle: call_pload.dirhandle.clone(),
             dirattr,

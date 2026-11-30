@@ -59,7 +59,7 @@ impl ProtoPktProcessor for ProtoTest {
 
 impl PktStreamProcessor for ProtoTest {
 
-    fn new(infos: &PktInfoStack) -> Self {
+    fn new() -> Self {
         Self {
             expectations: Vec::new(),
         }

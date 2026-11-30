@@ -1,5 +1,5 @@
 use crate::base::{Parser, ParseErr, UniqueId, atoi};
-use crate::packet::PktConnInfo;
+use crate::conntrack::ConntrackFlow;
 use crate::proto::Protocols;
 use crate::expectation::{ExpectationTable, ExpectationEntry, ExpectationType};
 use crate::proto::sunrpc::xdr::*;
@@ -44,47 +44,28 @@ pub struct NetPortmapReplyGetport {
 
 pub struct ProtoPortmap {
 
-    conn_id: UniqueId,
-    conn_info: PktConnInfo,
-    client_addr: Option<IpAddr>,
-    client_port: Option<u16>,
-    server_addr: Option<IpAddr>,
-    server_port: Option<u16>,
     version: u32,
 
 }
 
 impl ProtoPortmap {
 
-    pub fn new(conn_id: &UniqueId, conn_info: PktConnInfo, version: u32) -> Option<Self> {
+    pub fn new(version: u32) -> Option<Self> {
         if version != 2 && version != 3 {
             debug!("Invalid portmap version");
             return None;
         }
 
         Some(Self {
-            conn_id: conn_id.clone(),
-            conn_info: conn_info.clone(),
             version,
-            client_addr: None,
-            client_port: None,
-            server_addr: None,
-            server_port: None,
         })
     }
 
-    pub fn parse_call<T: Parser>(&mut self, xid: u32, proc: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
-
-        if self.server_addr.is_none() {
-            self.client_addr = self.conn_info.src_host;
-            self.client_port = self.conn_info.src_port;
-            self.server_addr = self.conn_info.dst_host;
-            self.server_port = self.conn_info.dst_port;
-        }
+    pub fn parse_call<T: Parser>(&mut self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         match self.version {
             2 => match proc {
-                3 => self.getport_call(xid, parser),
+                3 => self.getport_call(xid, flow, parser),
                 _ => Err(ParseErr::Invalid("Unknown PORTMAP procedure called"))
             },
             3 => match proc {
@@ -95,19 +76,12 @@ impl ProtoPortmap {
         }
     }
 
-    pub fn parse_reply<T: Parser>(&mut self, xid: u32, proc: u32, parser: &mut T, event: Option<EventRef>) -> Result<(), ParseErr> {
-
-        if self.server_addr.is_none() {
-            self.client_addr = self.conn_info.dst_host;
-            self.client_port = self.conn_info.dst_port;
-            self.server_addr = self.conn_info.src_host;
-            self.server_port = self.conn_info.src_port;
-        }
+    pub fn parse_reply<T: Parser>(&mut self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T, event: Option<EventRef>) -> Result<(), ParseErr> {
 
         match self.version {
 
             2 => match proc {
-                3 => self.getport_reply(xid, parser, event),
+                3 => self.getport_reply(xid, flow, parser, event),
                 _ => Err(ParseErr::Invalid("Unknown PORTMAP procedure replied"))
             },
             3 => match proc {
@@ -118,7 +92,7 @@ impl ProtoPortmap {
         }
     }
 
-    fn getport_call<T: Parser>(&self, _xid: u32, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
+    fn getport_call<T: Parser>(&self, _xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<Option<EventRef>, ParseErr> {
 
         // We don't check if the event is being listened to because we need to add the expectation
         // in the reply anyway
@@ -129,12 +103,14 @@ impl ProtoPortmap {
         let protocol = parser.read_u32_be()?;
         let port = parser.read_u32_be()?;
 
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         let evt_pload = NetPortmapCallGetport {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.client_addr.unwrap(),
-            client_port: self.client_port.unwrap(),
-            server_addr: self.server_addr.unwrap(),
-            server_port: self.server_port.unwrap(),
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             program,
             version,
             protocol,
@@ -147,21 +123,23 @@ impl ProtoPortmap {
         Ok(Some(evt))
     }
 
-    fn getport_reply<T: Parser>(&self, _xid: u32, parser: &mut T, event: Option<EventRef>) -> Result<(), ParseErr> {
+    fn getport_reply<T: Parser>(&self, _xid: u32, flow: &ConntrackFlow, parser: &mut T, event: Option<EventRef>) -> Result<(), ParseErr> {
 
         let EventPayload::NetPortmapCallGetport(ref pload) = event.as_ref().unwrap().as_ref().payload else { unreachable!(); };
 
-        let Some(IpAddr::V4(server)) = self.server_addr else { return Ok(()); };
+        let (server_addr, server_port) = flow.server();
+        let IpAddr::V4(server) = server_addr else { return Ok(()); };
 
         let timestamp = parser.timestamp();
         let port = parser.read_u32_be()?;
 
+        let (client_addr, client_port) = flow.client();
         let evt_pload = NetPortmapReplyGetport {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.client_addr.unwrap(),
-            client_port: self.client_port.unwrap(),
-            server_addr: self.server_addr.unwrap(),
-            server_port: self.server_port.unwrap(),
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             program: pload.program,
             version: pload.version,
             protocol: pload.protocol,

@@ -7,13 +7,12 @@ pub mod mount;
 use crate::base::{Parser, ParseErr};
 use crate::proto::ProtoPktProcessor;
 use crate::stream::{PktStreamProcessor, PktStreamParser};
-use crate::packet::{Packet, PktInfoStack, PktConnInfo};
+use crate::packet::{Packet, PktInfoStack};
 use crate::conntrack::{ConntrackDirection, ConntrackTableUnique, ConntrackData, ConntrackFlow};
 use crate::proto::sunrpc::nfsv3::ProtoNfsV3;
 use crate::proto::sunrpc::nfsv4::ProtoNfsV4;
 use crate::proto::sunrpc::portmap::ProtoPortmap;
 use crate::proto::sunrpc::mount::ProtoMount;
-use crate::base::UniqueId;
 use crate::config::Config;
 use crate::event::EventRef;
 
@@ -58,8 +57,6 @@ enum ProtoSunRpcTcpState {
 
 pub struct ConntrackSunRpc {
 
-    conn_id: UniqueId,
-    conn_info: PktConnInfo,
     prog: Option<ProtoSunRpcProg>,
     version: Option<u32>,
     calls: SmallVec<[ProtoSunRpcCall; 2]>,
@@ -77,18 +74,16 @@ enum ProtoSunRpcProg {
 
 impl ConntrackSunRpc {
 
-    pub fn new(infos: &PktInfoStack) -> Self {
+    pub fn new() -> Self {
         Self {
             prog: None,
             version: None,
             calls: SmallVec::new(),
-            conn_id: infos.get_conn_id().unwrap().clone(),
-            conn_info: infos.get_conn_info(),
             prog_id: 0,
         }
     }
 
-    fn parse_call<T: Parser>(&mut self, xid: u32, mut parser: T) -> Result<(), ParseErr> {
+    fn parse_call<T: Parser>(&mut self, xid: u32, mut parser: T, dir: ConntrackDirection, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
         
         // We must parse starting the RPC version
 
@@ -98,6 +93,9 @@ impl ConntrackSunRpc {
             return Err(ParseErr::Invalid("Invalid RPC version"));
         }
 
+        // Calls come from the client
+        flow.set_client_dir(dir);
+
         let program = parser.read_u32_be()?;
         let prog_version = parser.read_u32_be()?;
 
@@ -106,17 +104,17 @@ impl ConntrackSunRpc {
         if self.prog_id == 0 {
             self.prog_id = program;
             self.prog = match program {
-                100000 => match ProtoPortmap::new(&self.conn_id, self.conn_info, prog_version) {
+                100000 => match ProtoPortmap::new(prog_version) {
                     Some(p) => Some(ProtoSunRpcProg::Portmap(p)),
                     None => None,
                 },
                 100003 => match prog_version {
-                    3 => Some(ProtoSunRpcProg::NfsV3(ProtoNfsV3::new(&self.conn_id, self.conn_info))),
-                    4 => Some(ProtoSunRpcProg::NfsV4(ProtoNfsV4::new(&self.conn_id, self.conn_info))),
+                    3 => Some(ProtoSunRpcProg::NfsV3(ProtoNfsV3::new())),
+                    4 => Some(ProtoSunRpcProg::NfsV4(ProtoNfsV4::new())),
                     _ => return Err(ParseErr::Invalid("Invalid NFS version")),
                 },
 
-                100005 => match ProtoMount::new(&self.conn_id, self.conn_info, prog_version) {
+                100005 => match ProtoMount::new(prog_version) {
                     Some(p) => Some(ProtoSunRpcProg::Mount(p)),
                     None => None,
                 }
@@ -164,22 +162,22 @@ impl ConntrackSunRpc {
 
         let ret = if parser.remaining_len() > 0 {
             match &mut prog {
-                ProtoSunRpcProg::Portmap(p) => match p.parse_call(xid, proc, &mut parser) {
+                ProtoSunRpcProg::Portmap(p) => match p.parse_call(xid, proc, flow, &mut parser) {
                     Ok(evt) => {
                         call.data = ProtoSunRpcCallData::Portmap(evt);
                         Ok(())
                     },
                     Err(e) => Err(e),
                 },
-                ProtoSunRpcProg::NfsV3(p) => match p.parse_call(xid, proc, &mut parser) {
+                ProtoSunRpcProg::NfsV3(p) => match p.parse_call(xid, proc, flow, &mut parser) {
                     Ok(evt) => {
                         call.data = ProtoSunRpcCallData::NfsV3(evt);
                         Ok(())
                     },
                     Err(e) => Err(e),
                 },
-                ProtoSunRpcProg::NfsV4(p) => p.parse_call(xid, proc, &mut parser),
-                ProtoSunRpcProg::Mount(p) => match p.parse_call(xid, proc, &mut parser) {
+                ProtoSunRpcProg::NfsV4(p) => p.parse_call(xid, proc, flow, &mut parser),
+                ProtoSunRpcProg::Mount(p) => match p.parse_call(xid, proc, flow, &mut parser) {
                     Ok(evt) => {
                         call.data = ProtoSunRpcCallData::Mount(evt);
                         Ok(())
@@ -204,7 +202,7 @@ impl ConntrackSunRpc {
     }
 
 
-    fn parse_reply<T: Parser>(&mut self, xid: u32, mut parser: T) -> Result<(), ParseErr> {
+    fn parse_reply<T: Parser>(&mut self, xid: u32, mut parser: T, dir: ConntrackDirection, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         let call;
 
@@ -215,6 +213,9 @@ impl ConntrackSunRpc {
             debug!("XID {:x} for RPC call not found", xid);
             return Err(ParseErr::Invalid("Matching RPC call not found base on XID"));
         }
+
+        // Replies come from the server
+        flow.set_client_dir(dir.opposite());
 
         let mut prog = match &mut self.prog {
             Some(p) => p,
@@ -242,13 +243,13 @@ impl ConntrackSunRpc {
                     match &mut prog {
                         ProtoSunRpcProg::Portmap(p) => {
                             let ProtoSunRpcCallData::Portmap(data) = call.data else { unreachable!(); };
-                            p.parse_reply(xid, call.proc, &mut parser, data)
+                            p.parse_reply(xid, call.proc, flow, &mut parser, data)
                         },
                         ProtoSunRpcProg::NfsV3(p) => {
                             let ProtoSunRpcCallData::NfsV3(data) = call.data else { unreachable!(); };
-                            p.parse_reply(xid, call.proc, &mut parser, data)
+                            p.parse_reply(xid, call.proc, flow, &mut parser, data)
                         }
-                        ProtoSunRpcProg::NfsV4(p) => p.parse_reply(xid, call.proc, &mut parser),
+                        ProtoSunRpcProg::NfsV4(p) => p.parse_reply(xid, call.proc, flow, &mut parser),
                         ProtoSunRpcProg::Mount(p) => {
                             let ProtoSunRpcCallData::Mount(data) = call.data else { unreachable!(); };
                             p.parse_reply(xid, call.proc, &mut parser, data)
@@ -270,7 +271,7 @@ impl ConntrackSunRpc {
     }
 
 
-    pub fn process_message<T: Parser>(&mut self, mut parser: T) -> Result<(), ParseErr> {
+    pub fn process_message<T: Parser>(&mut self, mut parser: T, dir: ConntrackDirection, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         let xid = parser.read_u32_be()?;
         let msg_type = parser.read_u32_be()?;
@@ -278,8 +279,8 @@ impl ConntrackSunRpc {
 
         // This should not fail since we checked with has_len() earlier
         match msg_type {
-            0 => { self.parse_call(xid, parser) },
-            1 => { self.parse_reply(xid, parser) },
+            0 => { self.parse_call(xid, parser, dir, flow) },
+            1 => { self.parse_reply(xid, parser, dir, flow) },
             _ => {
                 Err(ParseErr::Invalid("Unknown RPC message type"))
             }
@@ -303,14 +304,16 @@ impl ProtoPktProcessor for ProtoSunRpcUdp {
     // SunRPC over UDP
     fn process(&mut self, pkt: &mut Packet, infos: &mut PktInfoStack) -> Result<(), ParseErr> {
 
-        let info = infos.proto_last();
-        let (ce, _) = self.ct.get(info.parent_ce().unwrap());
+        let (parent, dir) = infos.proto_last().parent_ce_ref().unwrap();
+        // Getting our conntrack may lock the parent to add it as a child
+        let ce = self.ct.get(parent);
 
+        // Lock the parent first, like when the parent removes its children
+        let mut parent_locked = parent.lock().unwrap();
         let mut ce_locked = ce.lock().unwrap();
-        let rpc = ce_locked.get_or_insert_with(|| ConntrackSunRpc::new(infos));
+        let rpc = ce_locked.get_or_insert_with(ConntrackSunRpc::new);
 
-
-        rpc.process_message(pkt.to_parser())
+        rpc.process_message(pkt.to_parser(), dir, parent_locked.flow().unwrap())
 
     }
 
@@ -325,9 +328,9 @@ pub struct ProtoSunRpcTcp {
 impl PktStreamProcessor for ProtoSunRpcTcp {
 
 
-    fn new(infos: &PktInfoStack) -> Self {
+    fn new() -> Self {
         Self {
-            rpc: ConntrackSunRpc::new(infos),
+            rpc: ConntrackSunRpc::new(),
             state: [ProtoSunRpcTcpState::Header, ProtoSunRpcTcpState::Header],
             frag_len: [0, 0],
         }
@@ -335,7 +338,7 @@ impl PktStreamProcessor for ProtoSunRpcTcp {
 
 
     // SUN RPC over TCP
-    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, _flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
+    fn process(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         trace!("Processing packet at {:?}", parser.timestamp());
 
@@ -354,7 +357,7 @@ impl PktStreamProcessor for ProtoSunRpcTcp {
         self.state[dir as usize] = ProtoSunRpcTcpState::Header;
         self.frag_len[dir as usize] = 0;
 
-        self.rpc.process_message(msg_parser)
+        self.rpc.process_message(msg_parser, dir, flow)
 
     }
 }

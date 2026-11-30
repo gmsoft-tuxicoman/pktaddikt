@@ -601,7 +601,7 @@ pub struct ProtoDnsTcp {
 
 impl PktStreamProcessor for ProtoDnsTcp {
 
-    fn new(_infos: &PktInfoStack) -> Self {
+    fn new() -> Self {
         Self {
             tcp_bytes: None,
         }

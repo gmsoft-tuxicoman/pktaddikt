@@ -1,5 +1,5 @@
 use crate::base::{Parser, ParseErr};
-use crate::packet::{Packet, PktInfoStack, PktTime};
+use crate::packet::{Packet, PktTime};
 use crate::proto::Protocols;
 use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::proto::test::ProtoTest;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tracing::debug;
 
 pub trait PktStreamProcessor {
-    fn new(infos: &PktInfoStack) -> Self;
+    fn new() -> Self;
     fn process(&mut self, dir: ConntrackDirection, parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr>;
 }
 
@@ -40,15 +40,15 @@ pub struct PktStream {
 
 impl PktStream {
 
-    pub fn new(proto: Protocols, infos: &PktInfoStack) -> Option<PktStream> {
+    pub fn new(proto: Protocols) -> Option<PktStream> {
         Some(PktStream {
             proto: match proto {
-                Protocols::Test => PktStreamProto::Test(<ProtoTest as PktStreamProcessor>::new(infos)),
-                Protocols::Http => PktStreamProto::Http(ProtoHttp::new(infos)),
-                Protocols::Dns => PktStreamProto::Dns(ProtoDnsTcp::new(infos)),
-                Protocols::Tls => PktStreamProto::Tls(ProtoTls::new(infos)),
-                Protocols::SunRpc => PktStreamProto::SunRpc(ProtoSunRpcTcp::new(infos)),
-                Protocols::Ssh => PktStreamProto::Ssh(ProtoSsh::new(infos)),
+                Protocols::Test => PktStreamProto::Test(<ProtoTest as PktStreamProcessor>::new()),
+                Protocols::Http => PktStreamProto::Http(ProtoHttp::new()),
+                Protocols::Dns => PktStreamProto::Dns(ProtoDnsTcp::new()),
+                Protocols::Tls => PktStreamProto::Tls(ProtoTls::new()),
+                Protocols::SunRpc => PktStreamProto::SunRpc(ProtoSunRpcTcp::new()),
+                Protocols::Ssh => PktStreamProto::Ssh(ProtoSsh::new()),
                 _ => return None
             },
             pkt_buff_fwd: SmallVec::new(),

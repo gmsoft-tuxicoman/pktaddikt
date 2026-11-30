@@ -1,6 +1,6 @@
 use crate::base::{Parser, ParseErr};
 use crate::stream::{PktStreamProcessor, PktStreamParser};
-use crate::packet::{PktInfoStack, PktTime};
+use crate::packet::PktTime;
 use std::net::IpAddr;
 use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::event::{Event, EventPayload, EventStr, EventKind};
@@ -549,7 +549,7 @@ impl Drop for ProtoHttp {
 
 impl PktStreamProcessor for ProtoHttp {
 
-    fn new(_infos: &PktInfoStack) -> Self {
+    fn new() -> Self {
 
 
         ProtoHttp {
@@ -650,7 +650,7 @@ mod tests {
 
         infos.proto_push(Protocols::Http, None);
 
-        let mut stream = PktStream::new(Protocols::Http, &infos).unwrap();
+        let mut stream = PktStream::new(Protocols::Http).unwrap();
         let mut flow = ConntrackFlow::new(UniqueId::new(PktTime::from_micros(0)), &infos, ConntrackDirection::Forward);
 
         let mut pkt = Packet::from_slice(PktTime::from_micros(0), b"GET / HTTP/1.1\r\n");

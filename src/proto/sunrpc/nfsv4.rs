@@ -2,7 +2,7 @@ use crate::base::{Parser, ParseErr};
 use crate::event::{EventStr, EventKind, Event, EventPayload};
 use crate::messagebus::MessageBus;
 use crate::base::UniqueId;
-use crate::packet::PktConnInfo;
+use crate::conntrack::ConntrackFlow;
 use crate::proto::sunrpc::xdr::*;
 use crate::blob::Blob;
 
@@ -58,13 +58,7 @@ pub struct NetNfsV4CallCreateSession {
 
 pub struct ProtoNfsV4 {
 
-    conn_id: UniqueId,
-    conn_info: PktConnInfo,
     blobs: HashMap<Vec<u8>, Blob>,
-    server_addr: Option<IpAddr>,
-    server_port: Option<u16>,
-    client_addr: Option<IpAddr>,
-    client_port: Option<u16>,
 
 }
 
@@ -74,28 +68,14 @@ impl ProtoNfsV4 {
     const NFS4_VERIFIER_SIZE: u32 = 8;
     const NFS4_SESSIONID_SIZE: u32 = 16;
 
-    pub fn new(conn_id: &UniqueId, conn_info: PktConnInfo) -> Self {
+    pub fn new() -> Self {
 
         Self {
-            conn_id: conn_id.clone(),
-            conn_info: conn_info.clone(),
             blobs: HashMap::new(),
-            server_addr: None,
-            server_port: None,
-            client_addr: None,
-            client_port: None,
         }
     }
 
-    pub fn parse_call<T: Parser>(&mut self, xid: u32, proc: u32, parser: &mut T) -> Result<(), ParseErr> {
-
-        if self.server_addr.is_none() {
-            // ConnInfo will be in the right direction for the first call/reply
-            self.client_addr = self.conn_info.src_host;
-            self.client_port = self.conn_info.src_port;
-            self.server_addr = self.conn_info.dst_host;
-            self.server_port = self.conn_info.dst_port;
-        }
+    pub fn parse_call<T: Parser>(&mut self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<(), ParseErr> {
 
         if proc != 1 { // NFSv4 only has COMPOUND
             return Err(ParseErr::Invalid("Unknown NFSv4 procedure called"));
@@ -123,8 +103,8 @@ impl ProtoNfsV4 {
                 24 => self.putrootfh_call(xid, parser),
                 26 => self.readdir_call(xid, parser),
                 30 => self.renew_call(xid, parser),
-                42 => self.exchange_id_call(xid, parser),
-                43 => self.create_session_call(xid, parser),
+                42 => self.exchange_id_call(xid, flow, parser),
+                43 => self.create_session_call(xid, flow, parser),
                 44 => self.destroy_session_call(xid, parser),
                 46 => self.get_dir_delegation_call(xid, parser),
                 52 => self.secinfo_no_name_call(xid, parser),
@@ -142,15 +122,7 @@ impl ProtoNfsV4 {
         Ok(())
     }
 
-    pub fn parse_reply<T: Parser>(&mut self, xid: u32, proc: u32, parser: &mut T) -> Result<(), ParseErr> {
-
-        if self.server_addr.is_none() {
-            // ConnInfo will be in the right direction for the first call/reply
-            self.client_addr = self.conn_info.dst_host;
-            self.client_port = self.conn_info.dst_port;
-            self.server_addr = self.conn_info.src_host;
-            self.server_port = self.conn_info.src_port;
-        }
+    pub fn parse_reply<T: Parser>(&mut self, xid: u32, proc: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<(), ParseErr> {
 
         if proc != 1 { // NFSv4 only has COMPOUND
             return Err(ParseErr::Invalid("Unknown NFSv4 procedure in replied"));
@@ -178,7 +150,7 @@ impl ProtoNfsV4 {
                 24 => self.putrootfh_reply(xid, status, parser),
                 26 => self.readdir_reply(xid, status, parser),
                 30 => self.renew_reply(xid, status, parser),
-                42 => self.exchange_id_reply(xid, status, parser),
+                42 => self.exchange_id_reply(xid, flow, status, parser),
                 43 => self.create_session_reply(xid, status, parser),
                 44 => self.destroy_session_reply(xid, status, parser),
                 46 => self.get_dir_delegation_reply(xid, status, parser),
@@ -198,18 +170,20 @@ impl ProtoNfsV4 {
 
     }
 
-    fn event_base(&self, xid: u32) -> NetNfsV4Base {
+    fn event_base(flow: &ConntrackFlow, xid: u32) -> NetNfsV4Base {
+        let (client_addr, client_port) = flow.client();
+        let (server_addr, server_port) = flow.server();
         NetNfsV4Base {
-            conn_id: self.conn_id.clone(),
-            client_addr: self.client_addr.unwrap(),
-            client_port: self.client_port.unwrap(),
-            server_addr: self.server_addr.unwrap(),
-            server_port: self.server_port.unwrap(),
+            conn_id: flow.conn_id.clone(),
+            client_addr,
+            client_port,
+            server_addr,
+            server_port,
             xid,
         }
     }
 
-    fn exchange_id_call<T: Parser>(&self, xid: u32, parser: &mut T) -> Result<(), ParseErr> {
+    fn exchange_id_call<T: Parser>(&self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<(), ParseErr> {
 
         trace!("EXCHANGE_ID CALL");
 
@@ -267,7 +241,7 @@ impl ProtoNfsV4 {
         if MessageBus::event_has_subscribers(EventKind::NetNfsV4CallExchangeId) {
 
             let evt_pload = NetNfsV4CallExchangeId {
-                base: self.event_base(xid),
+                base: ProtoNfsV4::event_base(flow, xid),
                 co_ownerid: co_ownerid.into(),
                 nii_domain: nii_domain.map(Into::into),
                 nii_name: nii_name.map(Into::into),
@@ -279,7 +253,7 @@ impl ProtoNfsV4 {
         Ok(())
     }
 
-    fn exchange_id_reply<T: Parser>(&self, xid: u32, status: u32, parser: &mut T) -> Result<(), ParseErr> {
+    fn exchange_id_reply<T: Parser>(&self, xid: u32, flow: &ConntrackFlow, status: u32, parser: &mut T) -> Result<(), ParseErr> {
 
         trace!("EXCHANGE_ID REPLY");
 
@@ -337,7 +311,7 @@ impl ProtoNfsV4 {
         if MessageBus::event_has_subscribers(EventKind::NetNfsV4ReplyExchangeId) {
 
             let evt_pload = NetNfsV4ReplyExchangeId {
-                base: self.event_base(xid),
+                base: ProtoNfsV4::event_base(flow, xid),
                 so_major_id: so_major_id.into(),
                 eir_server_scope: eir_server_scope.into(),
                 nii_domain: nii_domain.map(Into::into),
@@ -351,7 +325,7 @@ impl ProtoNfsV4 {
         Ok(())
     }
 
-    fn create_session_call<T: Parser>(&self, xid: u32, parser: &mut T) -> Result<(), ParseErr> {
+    fn create_session_call<T: Parser>(&self, xid: u32, flow: &ConntrackFlow, parser: &mut T) -> Result<(), ParseErr> {
 
         trace!("CREATE_SESSION CALL");
 
@@ -419,7 +393,7 @@ impl ProtoNfsV4 {
         if MessageBus::event_has_subscribers(EventKind::NetNfsV4CallCreateSession) {
 
             let evt_pload = NetNfsV4CallCreateSession {
-                base: self.event_base(xid),
+                base: ProtoNfsV4::event_base(flow, xid),
                 machine_name: machine_name.map(Into::into),
                 uid,
                 gid,

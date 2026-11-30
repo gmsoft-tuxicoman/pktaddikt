@@ -1,6 +1,6 @@
 use crate::base::{Parser, ParseErr};
 use crate::stream::{PktStreamProcessor, PktStreamParser};
-use crate::packet::{PktInfoStack, Packet, PktTime};
+use crate::packet::{Packet, PktTime};
 use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::event::{EventStr, EventKind, Event, EventPayload};
 use crate::base::UniqueId;
@@ -74,7 +74,7 @@ pub struct ProtoSsh {
 
 impl PktStreamProcessor for ProtoSsh {
 
-    fn new(_infos: &PktInfoStack) -> Self {
+    fn new() -> Self {
         Self {
             state: Default::default(),
             service_accept_len: None,

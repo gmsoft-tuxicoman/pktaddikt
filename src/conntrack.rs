@@ -188,10 +188,10 @@ impl<D: ConntrackData + 'static> ConntrackTableUnique<D> {
         }
     }
 
-    pub fn get(&self, parent: (ConntrackWeakRef, ConntrackDirection)) -> (ConntrackRefOf<D>, ConntrackDirection) {
+    pub fn get(&self, parent: &ConntrackRef) -> ConntrackRefOf<D> {
 
         let mut entries_locked = self.entries.lock().unwrap();
-        let key = parent.0.as_ptr() as *const () as usize;
+        let key = Arc::as_ptr(parent) as *const () as usize;
         let ce = entries_locked.entry(key).or_insert_with(|| {
 
             let entries = self.entries.clone();
@@ -200,11 +200,11 @@ impl<D: ConntrackData + 'static> ConntrackTableUnique<D> {
             });
             let ce = Conntrack::new(cleanup_cb);
             // The parent cleans up its unique child when it goes away
-            parent.0.upgrade().unwrap().lock().unwrap().children.push(ce.clone() as ConntrackRef);
+            parent.lock().unwrap().children.push(ce.clone() as ConntrackRef);
             ce
         });
 
-        (ce.clone(), parent.1)
+        ce.clone()
     }
 
     fn remove(entries: Arc<Mutex<HashMap<usize, ConntrackRefOf<D>>>>, key: usize) {
@@ -634,12 +634,13 @@ mod tests {
         let ct = ConntrackTableTest::new(CT_TEST_SIZE);
         let unique = ConntrackTableUnique::<()>::new();
 
-        let (parent, dir) = ct.get(ct_key, None);
-        let (child, _) = unique.get((downgrade(&parent), dir));
+        let (parent, _) = ct.get(ct_key, None);
+        let parent_ref = parent.clone() as ConntrackRef;
+        let child = unique.get(&parent_ref);
         assert_eq!(parent.lock().unwrap().children.len(), 1);
 
         // Same parent returns the same unique conntrack
-        let (child2, _) = unique.get((downgrade(&parent), dir));
+        let child2 = unique.get(&parent_ref);
         assert!(Arc::ptr_eq(&child, &child2));
         assert_eq!(parent.lock().unwrap().children.len(), 1);
 

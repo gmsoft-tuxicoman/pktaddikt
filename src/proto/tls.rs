@@ -1,6 +1,5 @@
 use crate::base::{Parser, ParseErr};
 use crate::stream::{PktStreamProcessor, PktStreamParser, PktSubStream};
-use crate::packet::PktInfoStack;
 use std::net::IpAddr;
 use crate::conntrack::{ConntrackDirection, ConntrackFlow};
 use crate::event::{EventStr, EventPayload, Event};
@@ -110,7 +109,7 @@ impl ProtoTls {
 
 impl PktStreamProcessor for ProtoTls {
 
-    fn new(_infos: &PktInfoStack) -> Self {
+    fn new() -> Self {
         Self {
             dir: [ProtoTlsDir::default(), ProtoTlsDir::default()],
         }

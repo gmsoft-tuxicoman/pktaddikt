@@ -3,7 +3,7 @@ use crate::base::Parser;
 use crate::blob::{BlobMsg, BlobMsgData};
 use crate::messagebus::MessageBus;
 
-use flate2::{Decompress, FlushDecompress};
+use flate2::{Decompress, FlushDecompress, Status};
 use std::sync::Arc;
 use tracing::{debug, trace};
 
@@ -14,7 +14,7 @@ pub struct DecoderGzip {
     decompress: Decompress,
     in_offset: u64,
     out_offset: u64,
-    in_error: bool,
+    done: bool,
 }
 
 
@@ -24,7 +24,7 @@ impl DecoderGzip {
     pub fn new_gzip() -> Self {
         Self {
             decompress: Decompress::new_gzip(15),
-            in_error: false,
+            done: false,
             in_offset: 0,
             out_offset: 0,
         }
@@ -33,7 +33,7 @@ impl DecoderGzip {
     pub fn new_deflate() -> Self {
         Self {
             decompress: Decompress::new(true),
-            in_error: false,
+            done: false,
             in_offset: 0,
             out_offset: 0,
         }
@@ -41,11 +41,11 @@ impl DecoderGzip {
 
     pub fn process_blob(&mut self, blob_id: u64, offset: u64, data: Packet) {
        
-        if self.in_error { return; };
+        if self.done { return; };
 
         if self.in_offset != offset {
             debug!("GZIP content not contiguous. Aborting.");
-            self.in_error = true;
+            self.done = true;
             return;
         }
 
@@ -57,13 +57,18 @@ impl DecoderGzip {
 
         let mut consumed = 0;
 
-        while consumed < input_len {
+        while consumed < input_len && !self.done {
             let mut output = Vec::with_capacity(4096); // FIXME use real page size instead
             match self.decompress.decompress_vec(&input[consumed as usize ..], &mut output, FlushDecompress::None) {
                 Err(e) => {
                     debug!("Error while decompressing payload: {}", e);
-                    self.in_error = true;
+                    self.done = true;
                     return;
+                },
+                Ok(Status::StreamEnd) => {
+                    // Ignore anything after the end of the stream
+                    trace!("End of compressed stream");
+                    self.done = true;
                 },
                 Ok(status) => {
                     trace!("Decompress status: {:?}", status);

@@ -183,6 +183,15 @@ impl PktInfoStack {
         }
     }
 
+    /// Destination MAC of the same frame as `src_mac()`, if it's a unicast
+    /// one. SLL2 only records the source.
+    pub fn dst_mac(&self) -> Option<EthernetMac> {
+        match self.link_info()? {
+            ProtoInfo::Ethernet(e) if e.dst.0[0] & 1 == 0 => Some(e.dst),
+            _ => None,
+        }
+    }
+
     /// How the same frame as `src_mac()` was addressed: from the destination
     /// MAC for Ethernet, from the packet type for SLL2. SLL2 marks what the
     /// capturing host sent as outgoing, which says nothing, so that's `None`.

@@ -167,11 +167,11 @@ impl IntelRunner {
             }
             EventPayload::NetTcpConnectionStart(p) => {
                 IntelRunner::conn_start(db, activity, evt.ts, &p.conn_id, Protocols::Tcp, p.initial_dir,
-                    (p.fwd_addr, p.fwd_port), (p.rev_addr, p.rev_port), p.first_mac, None);
+                    (p.fwd_addr, p.fwd_port, p.fwd_mac), (p.rev_addr, p.rev_port, p.rev_mac), None);
             }
             EventPayload::NetUdpConnectionStart(p) => {
                 IntelRunner::conn_start(db, activity, evt.ts, &p.conn_id, Protocols::Udp, p.initial_dir,
-                    (p.fwd_addr, p.fwd_port), (p.rev_addr, p.rev_port), p.first_mac, p.link_pkt_type);
+                    (p.fwd_addr, p.fwd_port, p.fwd_mac), (p.rev_addr, p.rev_port, p.rev_mac), p.link_pkt_type);
             }
             EventPayload::NetTcpConnectionEstablished(p) => {
                 activity.conn_established(&p.conn_id);
@@ -193,22 +193,22 @@ impl IntelRunner {
     }
 
     /// Resolve the endpoints of a new connection to hosts, then record it.
-    /// `first_mac` and `link_pkt_type` come from the first packet, sent in
+    /// The MACs and `link_pkt_type` come from the first packet, sent in
     /// `initial_dir`, whose sender is taken as the client; TCP has no
     /// `link_pkt_type`, it's always unicast. A broadcast or multicast
     /// destination isn't a host at all.
     fn conn_start(db: &mut HostDb, activity: &mut Activity, ts: PktTime, conn_id: &UniqueId, proto: Protocols,
-        initial_dir: ConntrackDirection, fwd: (IpAddr, u16), rev: (IpAddr, u16),
-        first_mac: Option<EthernetMac>, link_pkt_type: Option<PktLinkType>) {
+        initial_dir: ConntrackDirection, fwd: (IpAddr, u16, Option<EthernetMac>), rev: (IpAddr, u16, Option<EthernetMac>),
+        link_pkt_type: Option<PktLinkType>) {
 
-        let ((client_addr, client_port), (server_addr, server_port)) = match initial_dir {
+        let ((client_addr, client_port, client_mac), (server_addr, server_port, server_mac)) = match initial_dir {
             ConntrackDirection::Forward => (fwd, rev),
             ConntrackDirection::Reverse => (rev, fwd),
         };
         let role = ActivityRole::of_client(&server_addr, link_pkt_type);
-        let client = db.host_for_ip(&client_addr, first_mac, ts);
+        let client = db.host_for_ip(&client_addr, client_mac, ts);
         let server = match role {
-            ActivityRole::Client => db.host_for_ip(&server_addr, None, ts),
+            ActivityRole::Client => db.host_for_ip(&server_addr, server_mac, ts),
             _ => None,
         };
         activity.conn_start(conn_id, proto, role, initial_dir, client_addr, client_port, server_addr, server_port, client, server);

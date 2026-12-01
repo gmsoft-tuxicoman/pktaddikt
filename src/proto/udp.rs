@@ -48,8 +48,9 @@ pub struct NetUdpConnectionStart {
     pub rev_port: u16,
     /// Direction of the first packet
     pub initial_dir: ConntrackDirection,
-    /// Source MAC of the first packet, when it came off Ethernet.
-    pub first_mac: Option<EthernetMac>,
+    /// MAC of each end, from the first packet, when it came off Ethernet.
+    pub fwd_mac: Option<EthernetMac>,
+    pub rev_mac: Option<EthernetMac>,
     /// How the first packet was addressed at the link layer, when known.
     pub link_pkt_type: Option<PktLinkType>,
 }
@@ -191,6 +192,10 @@ impl ProtoPktProcessor for ProtoUdp {
 
                     let (fwd_addr, fwd_port) = cd.flow.endpoint(ConntrackDirection::Forward);
                     let (rev_addr, rev_port) = cd.flow.endpoint(ConntrackDirection::Reverse);
+                    let (fwd_mac, rev_mac) = match ce_dir {
+                        ConntrackDirection::Forward => (infos.src_mac(), infos.dst_mac()),
+                        ConntrackDirection::Reverse => (infos.dst_mac(), infos.src_mac()),
+                    };
                     let evt_pload = NetUdpConnectionStart {
                         conn_id: cd.flow.conn_id.clone(),
                         fwd_addr,
@@ -198,7 +203,8 @@ impl ProtoPktProcessor for ProtoUdp {
                         rev_addr,
                         rev_port,
                         initial_dir: ce_dir,
-                        first_mac: infos.src_mac(),
+                        fwd_mac,
+                        rev_mac,
                         link_pkt_type: infos.link_pkt_type(),
                     };
                     let evt = Event::new(cd.start_ts, EventPayload::NetUdpConnectionStart(evt_pload));

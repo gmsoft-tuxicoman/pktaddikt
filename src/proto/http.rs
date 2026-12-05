@@ -138,7 +138,8 @@ impl ProtoHttp {
         // Check if there is any reason to parse Http stuff first
         if ! (MessageBus::event_has_subscribers(EventKind::NetHttpRequest)
             || MessageBus::event_has_subscribers(EventKind::NetHttpResponse)
-            || MessageBus::event_has_subscribers(EventKind::NetHttpTransaction)) {
+            || MessageBus::event_has_subscribers(EventKind::NetHttpTransaction)
+            || MessageBus::blob_has_subscribers()) {
             return Err(ParseErr::Stop);
         }
 
@@ -405,16 +406,32 @@ impl ProtoHttp {
         Ok(())
     }
 
+    // Feed the body to its blob, only if someone listens to blobs
+    fn body_data(&mut self, dir: ConntrackDirection, parser: &mut PktStreamParser, data_len: u32) -> Result<(), ParseErr> {
+
+        if ! MessageBus::blob_has_subscribers() {
+            return parser.skip(data_len);
+        }
+
+        let info = &mut self.info[dir as usize];
+        let blob = info.blob.get_or_insert_with(|| {
+            let blob = Blob::new(parser.timestamp(), None).set_decoder(&info.content_decoder);
+            match info.content_len {
+                Some(len) => blob.set_size(len),
+                None => blob,
+            }
+        });
+        blob.data(info.content_pos, parser.sub_packet(data_len)?);
+        Ok(())
+    }
+
     fn parse_body(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser) -> Result<(), ParseErr> {
 
         if let Some(content_len) = self.info[dir as usize].content_len {
             let mut remaining_len = content_len - self.info[dir as usize].content_pos;
 
-            let decoder = &self.info[dir as usize].content_decoder;
-            let blob = self.info[dir as usize].blob.get_or_insert_with(|| Blob::new(parser.timestamp(), None).set_size(content_len).set_decoder(decoder));
             let data_len = cmp::min(remaining_len as u32, parser.remaining_len());
-
-            blob.data(self.info[dir as usize].content_pos, parser.sub_packet(data_len)?);
+            self.body_data(dir, &mut parser, data_len)?;
 
             self.info[dir as usize].content_pos += data_len as u64;
             self.info[dir as usize].accumulated_body_len += data_len as u64;
@@ -428,10 +445,8 @@ impl ProtoHttp {
         } else {
             // No Content-Length, must be a HTTP/1.0 response containing the whole body
 
-            let decoder = &self.info[dir as usize].content_decoder;
-            let blob = self.info[dir as usize].blob.get_or_insert_with(|| Blob::new(parser.timestamp(), None).set_decoder(decoder));
             let data_len = parser.remaining_len();
-            blob.data(self.info[dir as usize].content_pos, parser.sub_packet(data_len)?);
+            self.body_data(dir, &mut parser, data_len)?;
             trace!("Got {} bytes of payload", data_len);
             self.info[dir as usize].content_pos += data_len as u64;
             self.info[dir as usize].accumulated_body_len += data_len as u64;

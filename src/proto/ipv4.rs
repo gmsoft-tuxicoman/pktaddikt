@@ -122,7 +122,7 @@ impl ProtoPktProcessor for ProtoIpv4 {
         // Shrink payload to the right size
         let data_len = (tot_len - hdr_len) as u32;
         if data_len < pkt.remaining_len() {
-            pkt.shrink(data_len);
+            pkt.truncate(data_len);
         }
 
 
@@ -317,15 +317,16 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_pkt_shrink() {
-        let data = vec![ 0x45, 0x00, 0x00, 0x15, 0xbe, 0xef, 0x00, 0x00, 0x40, 0x11, 0xff, 0xff, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0xff, 0xff ];
+    fn ipv4_pkt_truncate() {
+        let data = vec![ 0x45, 0x00, 0x00, 0x15, 0xbe, 0xef, 0x00, 0x00, 0x40, 0x11, 0xff, 0xff, 0x01, 0x01, 0x01, 0x01, 0x02, 0x02, 0x02, 0x02, 0xaa, 0xff, 0xff, 0xff ];
         let mut pkt = Packet::from_slice(PktTime::from_micros(0), &data);
         let mut infos = PktInfoStack::new(Protocols::Ipv4);
 
         let ret = ProtoIpv4::new().process(&mut pkt, &mut infos);
 
         assert_eq!(ret, Ok(()));
-        assert_eq!(pkt.remaining_len(), 1);
+        // Only the payload is left, not the padding
+        assert_eq!(pkt.remaining_data(), vec![ 0xaa ]);
 
     }
 

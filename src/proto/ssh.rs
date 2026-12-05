@@ -152,12 +152,12 @@ impl ProtoSsh {
         // Get ready for the next packet
         state.pkt_len = None;
 
-        let padding_len = bin_pkt.read_u8()?;
-        if (padding_len as u32) > pkt_len {
+        let padding_len = bin_pkt.read_u8()? as u32;
+        if padding_len > bin_pkt.remaining_len() {
             return Err(ParseErr::Invalid("Padding length bigger than packet"));
         }
 
-        bin_pkt.shrink(padding_len as u32);
+        bin_pkt.truncate(bin_pkt.remaining_len() - padding_len);
 
         let msg_type = bin_pkt.read_u8()?;
         trace!("SSH packet type {}", msg_type);

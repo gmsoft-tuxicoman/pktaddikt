@@ -127,7 +127,7 @@ impl ProtoPktProcessor for ProtoUdp {
 
         if data_len < pkt.remaining_len() {
             // Shrink remaining payload to advertised size
-            pkt.shrink(data_len);
+            pkt.truncate(data_len);
         }
 
         let info = infos.proto_last_mut();

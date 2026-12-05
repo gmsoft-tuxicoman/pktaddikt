@@ -339,10 +339,11 @@ impl<'a> Packet<'a> {
         &self.data.as_slice()[self.range.0 as usize .. self.range.1 as usize]
     }
 
+    // Keep only the first len bytes of the remaining data
     #[inline]
-    pub fn shrink(&mut self, size: u32) {
-        assert!(self.remaining_len() >= size, "Trying to shrink a packet with a bigger or equal length!");
-        self.range.1 -= size;
+    pub fn truncate(&mut self, len: u32) {
+        assert!(self.remaining_len() >= len, "Trying to truncate a packet to a bigger length!");
+        self.range.1 = self.range.0 + len;
     }
 
     #[inline]

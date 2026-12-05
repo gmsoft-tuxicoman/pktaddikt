@@ -289,7 +289,7 @@ impl ProtoTlsHandshake {
         if extensions_len > parser.remaining_len() {
             return Err(ParseErr::Invalid("Extensions length bigger than TLS Client Hello remaining length"));
         } else if extensions_len < parser.remaining_len() {
-            parser.shrink(extensions_len);
+            parser.truncate(extensions_len);
             // WEIRD should be equal
         }
 
@@ -340,7 +340,7 @@ impl ProtoTlsHandshake {
                     if alpn_len > epkt.remaining_len() {
                         return Err(ParseErr::Invalid("TLS ClientHello ALPN extension len > than advertised extension len"));
                     }
-                    epkt.shrink(alpn_len);
+                    epkt.truncate(alpn_len);
                     while epkt.remaining_len() > 0 {
                         let proto_len = epkt.read_u8()? as u32;
                         let proto = epkt.read(proto_len)?;

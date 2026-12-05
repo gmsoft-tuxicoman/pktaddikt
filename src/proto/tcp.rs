@@ -123,7 +123,7 @@ impl ProtoPktProcessor for ProtoTcp {
         if ((flags & TCP_TH_RST) != 0) && pkt.remaining_len() > 0 {
             // RFC 1122 4.2.2.12 : RST may contain the data that caused the packet to be sent,
             // discard it
-            pkt.shrink(0);
+            pkt.truncate(0);
         }
 
 

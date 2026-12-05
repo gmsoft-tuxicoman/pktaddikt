@@ -193,7 +193,7 @@ impl<'a, 'b> PktStreamParser<'a, 'b> {
 
         }
 
-        if ret.len() > 1 && ret[ret.len() - 1] == b'\r' {
+        if ret.last() == Some(&b'\r') {
             ret.pop(); // Remove \r
         }
 
@@ -701,6 +701,29 @@ mod tests {
             assert_eq!(ret, Err(ParseErr::Truncated));
         }
 
+    }
+
+    #[test]
+    fn pktstreamparser_readline_split_crlf() {
+
+        // Empty line with the CR and LF in different packets
+        let data1 = b"Header: value\r\n\r";
+        let mut pkt1 = Packet::from_slice(PktTime::from_micros(0), data1);
+        let data2 = b"\n";
+        let mut pkt2 = Packet::from_slice(PktTime::from_micros(0), data2);
+
+        let mut stream = PktSubStream::new();
+
+        {
+            let mut parser = stream.add_packet(&mut pkt1);
+            assert_eq!(parser.readline(1024).unwrap().as_ref(), b"Header: value");
+            assert_eq!(parser.readline(1024), Err(ParseErr::Truncated));
+        }
+
+        {
+            let mut parser = stream.add_packet(&mut pkt2);
+            assert_eq!(parser.readline(1024).unwrap().as_ref(), b"");
+        }
     }
 
     #[test]

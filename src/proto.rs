@@ -30,6 +30,7 @@ use crate::proto::icmpv6::{ProtoIcmpv6, ProtoIcmpv6Info};
 use crate::proto::dns::ProtoDnsUdp;
 use crate::proto::sunrpc::{ProtoSunRpcUdp, SunRpcConfig};
 use crate::proto::dhcp::{ProtoDhcp, ProtoDhcpInfo, DhcpConfig};
+use crate::proto::http::HttpConfig;
 use crate::packet::{Packet, PktInfoStack};
 use crate::timer::TimerManager;
 use crate::config::Config;
@@ -56,6 +57,8 @@ pub struct ProtoConfig {
     sunrpc: SunRpcConfig,
     #[serde(default)]
     dhcp: DhcpConfig,
+    #[serde(default)]
+    http: HttpConfig,
 }
 
 impl Default for ProtoConfig {
@@ -68,6 +71,7 @@ impl Default for ProtoConfig {
             udp: UdpConfig::default(),
             sunrpc: SunRpcConfig::default(),
             dhcp: DhcpConfig::default(),
+            http: HttpConfig::default(),
         }
     }
 }

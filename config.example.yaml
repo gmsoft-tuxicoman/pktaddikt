@@ -88,3 +88,5 @@ outputs:
 #    max_call_queue: 8          # maximum number of RPC calls to remember per connection (UDP or TCP)
 #  dhcp:
 #    dora_timeoute: 70          # time to wait after the last DHCP message to generate the DORA event
+#  http:
+#    max_line_len: 16384        # longest request/header line before giving up on the connection

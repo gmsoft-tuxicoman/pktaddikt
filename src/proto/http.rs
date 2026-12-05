@@ -8,10 +8,11 @@ use crate::messagebus::MessageBus;
 use crate::base::{atoi, htoi, UniqueId};
 use crate::blob::Blob;
 use crate::decoder::DecoderKind;
+use crate::config::Config;
 
 use memchr::memchr;
 use tracing::trace;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp;
 use std::collections::VecDeque;
 
@@ -107,12 +108,27 @@ impl ProtoHttpStateInfo {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpConfig {
+    pub max_line_len: u32,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            max_line_len: 16384,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ProtoHttp {
 
     info: [ProtoHttpStateInfo;2],
     last_status: u16,
     request_queue: VecDeque<NetHttpRequest>,
+    max_line_len: u32,
 }
 
 impl ProtoHttp {
@@ -129,7 +145,7 @@ impl ProtoHttp {
 
         let ts = parser.timestamp();
 
-        let line = parser.readline()?;
+        let line = parser.readline(self.max_line_len)?;
 
         trace!("Parsing first line : {}", String::from_utf8_lossy(&line));
 
@@ -289,7 +305,7 @@ impl ProtoHttp {
     }
 
     fn parse_headers(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &ConntrackFlow) -> Result<(), ParseErr> {
-        let line = parser.readline()?;
+        let line = parser.readline(self.max_line_len)?;
 
         if line.len() == 0 {
             // All headers are processed
@@ -444,7 +460,7 @@ impl ProtoHttp {
                 trace!("Got {} of chunked payload ({}/{})", data_len, self.info[dir as usize].content_pos, chunk_len);
             }
 
-            let line = parser.readline()?;
+            let line = parser.readline(self.max_line_len)?;
 
             if line.len() > 0 {
                 // Line is supposed to be empty
@@ -463,7 +479,7 @@ impl ProtoHttp {
 
             // First, read the chunk length
 
-            let line = parser.readline()?;
+            let line = parser.readline(self.max_line_len)?;
 
             if line.len() > 10 {
                 // Chunk is wayy too big
@@ -575,6 +591,7 @@ impl PktStreamProcessor for ProtoHttp {
             } ],
             last_status: 0,
             request_queue: VecDeque::new(),
+            max_line_len: Config::get().proto.http.max_line_len,
         }
     }
 

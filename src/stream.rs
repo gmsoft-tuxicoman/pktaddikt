@@ -155,7 +155,7 @@ impl<'a, 'b> PktStreamParser<'a, 'b> {
 
     #[cold]
     #[inline(never)]
-    pub fn readline_slow(&mut self) -> Result<Cow<'_, [u8]>, ParseErr> {
+    pub fn readline_slow(&mut self, max_len: u32) -> Result<Cow<'_, [u8]>, ParseErr> {
         let mut newline: Option<(usize, usize)> = None;
         let fake_id = self.pkt_buff.len();
         for (pkt_id, pkt) in self.pkt_buff.iter().enumerate().chain(std::iter::once((fake_id, & *self.pkt))) {
@@ -166,7 +166,12 @@ impl<'a, 'b> PktStreamParser<'a, 'b> {
             }
         }
 
-        let (pkt_id, off) = newline.ok_or(ParseErr::Truncated)?;
+        let Some((pkt_id, off)) = newline else {
+            if self.buffered_len() + self.pkt.remaining_len() > max_len {
+                return Err(ParseErr::Invalid("Line too long"));
+            }
+            return Err(ParseErr::Truncated);
+        };
 
         let mut ret = Vec::new();
 
@@ -196,10 +201,14 @@ impl<'a, 'b> PktStreamParser<'a, 'b> {
     }
 
     #[inline]
-    pub fn readline(&mut self) -> Result<Cow<'_, [u8]>, ParseErr> {
+    // Read a line, giving up if no newline is found within max_len bytes
+    pub fn readline(&mut self, max_len: u32) -> Result<Cow<'_, [u8]>, ParseErr> {
         if self.pkt_buff.is_empty() {
             let peek = self.pkt.peek();
             let Some(mut off) = memchr(b'\n', peek) else {
+                if self.pkt.remaining_len() > max_len {
+                    return Err(ParseErr::Invalid("Line too long"));
+                }
                 return Err(ParseErr::Truncated);
             };
             let mut skip = 1;
@@ -212,7 +221,7 @@ impl<'a, 'b> PktStreamParser<'a, 'b> {
             Ok(ret)
 
         } else {
-            self.readline_slow()
+            self.readline_slow(max_len)
         }
     }
 
@@ -621,10 +630,10 @@ mod tests {
         {
             let mut parser = stream.add_packet(&mut pkt1);
             // Fast path
-            let out = parser.readline().unwrap();
+            let out = parser.readline(1024).unwrap();
             assert_eq!(out.as_ref(), b"First line");
 
-            let ret = parser.readline();
+            let ret = parser.readline(1024);
             assert_eq!(ret, Err(ParseErr::Truncated));
         }
 
@@ -633,10 +642,10 @@ mod tests {
 
         {
             let mut parser = stream.add_packet(&mut pkt2);
-            let out = parser.readline().unwrap();
+            let out = parser.readline(1024).unwrap();
             assert_eq!(out.as_ref(), b"Second line");
 
-            let ret = parser.readline();
+            let ret = parser.readline(1024);
             assert_eq!(ret, Err(ParseErr::Truncated));
         }
 
@@ -645,7 +654,7 @@ mod tests {
 
         {
             let mut parser = stream.add_packet(&mut pkt3);
-            let out = parser.readline().unwrap();
+            let out = parser.readline(1024).unwrap();
             assert_eq!(out.as_ref(), b"Third line");
         }
 
@@ -656,7 +665,7 @@ mod tests {
             let mut parser = stream.add_packet(&mut pkt4);
 
             // Line not complete in pkt4
-            let ret = parser.readline();
+            let ret = parser.readline(1024);
             assert_eq!(ret, Err(ParseErr::Truncated));
         }
 
@@ -665,7 +674,7 @@ mod tests {
         {
             let mut parser = stream.add_packet(&mut pkt5);
 
-            let out = parser.readline().unwrap();
+            let out = parser.readline(1024).unwrap();
             assert_eq!(out.as_ref(), b"Fourth line");
 
         }
@@ -684,14 +693,33 @@ mod tests {
         {
             let mut parser = stream.add_packet(&mut pkt7);
 
-            let out = parser.readline().unwrap();
+            let out = parser.readline(1024).unwrap();
             assert_eq!(out.as_ref(), b"Fift line");
 
             // No more new line
-            let ret = parser.readline();
+            let ret = parser.readline(1024);
             assert_eq!(ret, Err(ParseErr::Truncated));
         }
 
+    }
+
+    #[test]
+    fn pktstreamparser_readline_too_long() {
+
+        let mut stream = PktSubStream::new();
+
+        // Buffer up to the limit without finding a newline
+        let max_len = 16384;
+        let pkt_len = Packet::PKT_ZERO_MAX_LEN as u32;
+        for _ in 0 .. max_len / pkt_len {
+            let mut pkt = Packet::from_zero(PktTime::from_micros(0), pkt_len);
+            let mut parser = stream.add_packet(&mut pkt);
+            assert_eq!(parser.readline(max_len), Err(ParseErr::Truncated));
+        }
+
+        let mut pkt = Packet::from_zero(PktTime::from_micros(0), pkt_len);
+        let mut parser = stream.add_packet(&mut pkt);
+        assert_eq!(parser.readline(max_len), Err(ParseErr::Invalid("Line too long")));
     }
 
     #[test]

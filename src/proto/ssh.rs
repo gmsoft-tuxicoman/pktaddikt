@@ -118,6 +118,9 @@ impl PktStreamProcessor for ProtoSsh {
 
 impl ProtoSsh {
 
+    // RFC 4253: the version line is at most 255 bytes, including CRLF
+    const MAX_VERSION_LEN: u32 = 255;
+
     fn process_handshake(&mut self, dir: ConntrackDirection, mut parser: PktStreamParser, flow: &mut ConntrackFlow) -> Result<(), ParseErr> {
 
         let state = &mut self.state[dir as usize];
@@ -321,7 +324,7 @@ impl ProtoSsh {
     }
 
     fn parse_version(mut parser: PktStreamParser) -> Result<Option<EventStr>, ParseErr> {
-        let line = parser.readline()?;
+        let line = parser.readline(Self::MAX_VERSION_LEN)?;
 
         if ! line.starts_with(b"SSH-") {
             trace!("Ignoring non SSH version banner");

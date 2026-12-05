@@ -29,11 +29,11 @@ strict-path = "0.2"
 flate2 = { version = "1.1", features = ["zlib"] }
 sha2 = "0.10"
 base64 = "0.22"
+regex = { version = "1", features = ["unicode-case"] }
 
 
 [dev-dependencies]
 tracing-test = "0.1"
-regex = { version = "1", features = ["unicode-case"] }
 
 [profile.profiling]
 inherits = "release"

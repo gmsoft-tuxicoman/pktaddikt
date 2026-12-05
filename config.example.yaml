@@ -8,6 +8,11 @@ input:
   #  type: pcap_file
   #  file: path/to/capture.pcap
 
+  # -- pcap_dir: reads all the pcap files of a directory, ordered by their first packet --
+  #  type: pcap_dir
+  #  directory: path/to/captures
+  #  match: '\.p?cap[0-9]*$' # optional, regex the file names must match
+
   # -- pcap_interface: reads from an interface --
   type: pcap_interface
   iface: eth0

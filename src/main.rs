@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::input::{Input, InputConfig};
-use crate::input::pcap::{PcapFileConfig, PcapInterfaceConfig};
+use crate::input::pcap::{PcapDirConfig, PcapFileConfig, PcapInterfaceConfig};
 use crate::output::OutputBuilder;
 use crate::messagebus::MessageBus;
 use clap::Parser;
@@ -29,11 +29,14 @@ struct CliOpts {
     #[arg(short = 'c', long = "config", default_value = "config.yaml")]
     config: String,
 
-    #[arg(short = 'r', long = "read", conflicts_with = "pcap_interface")]
+    #[arg(short = 'r', long = "read", conflicts_with_all = ["pcap_interface", "pcap_dir"])]
     pcap_file: Option<String>,
 
-    #[arg(short = 'i', long = "interface", conflicts_with = "pcap_file")]
+    #[arg(short = 'i', long = "interface", conflicts_with_all = ["pcap_file", "pcap_dir"])]
     pcap_interface: Option<String>,
+
+    #[arg(short = 'd', long = "dir", conflicts_with_all = ["pcap_file", "pcap_interface"])]
+    pcap_dir: Option<String>,
 
 }
 
@@ -64,9 +67,14 @@ fn main() {
         cfg.input = InputConfig::PcapFile(PcapFileConfig {
             file: cli_cfg.pcap_file.unwrap().clone(),
         });
+    } else if cli_cfg.pcap_dir.is_some() {
+        cfg.input = InputConfig::PcapDir(PcapDirConfig {
+            directory: cli_cfg.pcap_dir.unwrap().clone(),
+            ..Default::default()
+        });
     } else if cli_cfg.pcap_interface.is_some() {
         match cfg.input {
-            InputConfig::PcapFile(_) => {
+            InputConfig::PcapFile(_) | InputConfig::PcapDir(_) => {
                 cfg.input = InputConfig::PcapInterface(PcapInterfaceConfig {
                     iface: cli_cfg.pcap_interface.unwrap().clone(),
                     buffer_size: 65535,

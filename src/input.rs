@@ -1,4 +1,4 @@
-use crate::input::pcap::{InputPcap, PcapFileConfig, PcapInterfaceConfig};
+use crate::input::pcap::{InputPcap, PcapDirConfig, PcapFileConfig, PcapInterfaceConfig};
 use crate::config::Config;
 
 use serde::Deserialize;
@@ -11,6 +11,8 @@ pub enum InputConfig {
     PcapFile(PcapFileConfig),
     #[serde(rename = "pcap_interface")]
     PcapInterface(PcapInterfaceConfig),
+    #[serde(rename = "pcap_dir")]
+    PcapDir(PcapDirConfig),
 }
 
 impl Default for InputConfig {
@@ -39,6 +41,10 @@ impl Input {
             InputConfig::PcapFile(c) => {
                 println!("Using pcap file with file {}", c.file);
                 Input::Pcap(InputPcap::new_file())
+            },
+            InputConfig::PcapDir(c) => {
+                println!("Using pcap dir with directory {}", c.directory);
+                Input::Pcap(InputPcap::new_dir())
             }
         }
    }
